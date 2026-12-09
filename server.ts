@@ -1,0 +1,571 @@
+import dotenv from 'dotenv';
+import express from 'express';
+import type { Request, Response } from 'express';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.DIRECTION_LOCAL_ONLY === 'true' ? '127.0.0.1' : '0.0.0.0';
+const REPO_ROOT = process.env.DIRECTION_REPO_ROOT
+  ? path.resolve(process.env.DIRECTION_REPO_ROOT)
+  : process.cwd();
+const CHANNELS_ROOT = path.resolve(REPO_ROOT, 'channels');
+
+const SAFE_SEGMENT_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const ALLOWED_STATUSES = new Set(['unreviewed', 'ok', 'needs_fix', 'resolved']);
+
+interface FrameCaptureRecord {
+  id: string;
+  timestamp_sec: number;
+  data_url: string;
+  label: string;
+}
+
+interface DirectionRowRecord {
+  id: string;
+  beat_id: string;
+  cue_index: number;
+  time_label: string;
+  start_sec: number;
+  end_sec: number;
+  narration: string;
+  current_direction: string;
+  direction_comment: string;
+  tags: string[];
+  status: 'unreviewed' | 'ok' | 'needs_fix' | 'resolved';
+  captures?: FrameCaptureRecord[];
+}
+
+interface DirectionSheetRecord {
+  episode_id: string;
+  channel: string;
+  fps: number;
+  duration_sec: number;
+  updated_at: string;
+  rows: DirectionRowRecord[];
+}
+
+function resolveEpisodeOutputDir(channel: string, episodeId: string): string | null {
+  if (!SAFE_SEGMENT_RE.test(channel) || !SAFE_SEGMENT_RE.test(episodeId)) {
+    return null;
+  }
+  const outputDir = path.resolve(CHANNELS_ROOT, channel, 'episodes', episodeId, 'output');
+  if (!outputDir.startsWith(CHANNELS_ROOT + path.sep)) {
+    return null;
+  }
+  return outputDir;
+}
+
+function resolveSafeFile(outputDir: string, filename: string): string | null {
+  const target = path.resolve(outputDir, filename);
+  if (!target.startsWith(outputDir + path.sep)) {
+    return null;
+  }
+  return target;
+}
+
+async function atomicWriteFile(filePath: string, content: string): Promise<void> {
+  const dir = path.dirname(filePath);
+  await fsp.mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await fsp.writeFile(tmpPath, content, 'utf8');
+  await fsp.rename(tmpPath, filePath);
+}
+
+function escapeCsvCell(value: string): string {
+  const normalized = value.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (/[",\n]/.test(normalized)) {
+    return `"${normalized.replace(/"/g, '""')}"`;
+  }
+  return normalized;
+}
+
+const STATUS_LABELS_JA: Record<string, string> = {
+  unreviewed: '未確認',
+  ok: 'OK',
+  needs_fix: '要修正',
+  resolved: '修正済',
+};
+
+function serializeDirectionCsv(sheet: DirectionSheetRecord, includeExtraColumns: boolean): string {
+  const headers = includeExtraColumns
+    ? ['時間', 'Beat ID', 'ナレーション内容', '現状の演出・動きの狙い', 'ディレクション', 'ステータス', 'タグ']
+    : ['時間', 'Beat ID', 'ナレーション内容', '現状の演出・動きの狙い', 'ディレクション'];
+
+  const lines = [headers.map(escapeCsvCell).join(',')];
+
+  for (const row of sheet.rows) {
+    const baseCols = [
+      row.time_label ?? '',
+      row.beat_id ?? '',
+      row.narration ?? '',
+      row.current_direction ?? '',
+      row.direction_comment ?? '',
+    ];
+    if (includeExtraColumns) {
+      baseCols.push(STATUS_LABELS_JA[row.status] ?? row.status);
+      baseCols.push(Array.isArray(row.tags) ? row.tags.join(' / ') : '');
+    }
+    lines.push(baseCols.map((cell) => escapeCsvCell(String(cell))).join(','));
+  }
+
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+function sanitizeSheetPayload(
+  raw: unknown,
+  channel: string,
+  episodeId: string
+): DirectionSheetRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.rows)) return null;
+
+  const sanitizedRows: DirectionRowRecord[] = [];
+  for (let i = 0; i < obj.rows.length; i++) {
+    const item = obj.rows[i];
+    if (!item || typeof item !== 'object') return null;
+    const r = item as Record<string, unknown>;
+    const beatId = typeof r.beat_id === 'string' && r.beat_id.trim() ? r.beat_id.trim() : `beat_${i}`;
+    const cueIndex = typeof r.cue_index === 'number' && Number.isFinite(r.cue_index) ? r.cue_index : 0;
+    const statusRaw = typeof r.status === 'string' ? r.status : 'unreviewed';
+    const status = (ALLOWED_STATUSES.has(statusRaw) ? statusRaw : 'unreviewed') as DirectionRowRecord['status'];
+    const tags = Array.isArray(r.tags)
+      ? r.tags.filter((t): t is string => typeof t === 'string').slice(0, 12)
+      : [];
+
+    const captures: FrameCaptureRecord[] = Array.isArray(r.captures)
+      ? r.captures
+          .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+          .filter(
+            (c) =>
+              typeof c.id === 'string' &&
+              typeof c.data_url === 'string' &&
+              c.data_url.startsWith('data:image/png;base64,')
+          )
+          .slice(0, 6)
+          .map((c) => ({
+            id: String(c.id),
+            timestamp_sec: typeof c.timestamp_sec === 'number' ? c.timestamp_sec : 0,
+            data_url: String(c.data_url),
+            label: typeof c.label === 'string' ? c.label : '',
+          }))
+      : [];
+
+    sanitizedRows.push({
+      id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `${beatId}__${cueIndex}`,
+      beat_id: beatId,
+      cue_index: cueIndex,
+      time_label: typeof r.time_label === 'string' ? r.time_label : '',
+      start_sec: typeof r.start_sec === 'number' && Number.isFinite(r.start_sec) ? r.start_sec : 0,
+      end_sec: typeof r.end_sec === 'number' && Number.isFinite(r.end_sec) ? r.end_sec : 0,
+      narration: typeof r.narration === 'string' ? r.narration : '',
+      current_direction: typeof r.current_direction === 'string' ? r.current_direction : '',
+      direction_comment: typeof r.direction_comment === 'string' ? r.direction_comment : '',
+      tags,
+      status,
+      ...(captures.length > 0 ? { captures } : {}),
+    });
+  }
+
+  return {
+    episode_id: episodeId,
+    channel,
+    fps: typeof obj.fps === 'number' && Number.isFinite(obj.fps) ? obj.fps : 60,
+    duration_sec:
+      typeof obj.duration_sec === 'number' && Number.isFinite(obj.duration_sec) ? obj.duration_sec : 0,
+    updated_at: new Date().toISOString(),
+    rows: sanitizedRows,
+  };
+}
+
+async function scanEpisodes() {
+  const results: Array<{
+    channel: string;
+    episode_id: string;
+    source: 'server';
+    has_video: boolean;
+    has_sheet: boolean;
+    has_srt: boolean;
+    video_size_bytes: number;
+    duration_sec: number;
+    updated_at: string;
+    row_count: number;
+    needs_fix_count: number;
+    ok_count: number;
+    commented_count: number;
+  }> = [];
+
+  try {
+    const channelEntries = await fsp.readdir(CHANNELS_ROOT, { withFileTypes: true });
+    for (const chEntry of channelEntries) {
+      if (!chEntry.isDirectory() || !SAFE_SEGMENT_RE.test(chEntry.name)) continue;
+      const episodesDir = path.resolve(CHANNELS_ROOT, chEntry.name, 'episodes');
+      if (!episodesDir.startsWith(CHANNELS_ROOT + path.sep)) continue;
+
+      let episodeEntries: fs.Dirent[];
+      try {
+        episodeEntries = await fsp.readdir(episodesDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const epEntry of episodeEntries) {
+        if (!epEntry.isDirectory() || !SAFE_SEGMENT_RE.test(epEntry.name)) continue;
+        const outputDir = resolveEpisodeOutputDir(chEntry.name, epEntry.name);
+        if (!outputDir) continue;
+
+        const videoPath = resolveSafeFile(outputDir, 'final.mp4');
+        const sheetPath = resolveSafeFile(outputDir, 'direction_sheet.json');
+        const srtPath = resolveSafeFile(outputDir, 'subtitles.srt');
+        if (!videoPath || !sheetPath || !srtPath) continue;
+
+        let hasVideo = false;
+        let videoSize = 0;
+        try {
+          const stat = await fsp.stat(videoPath);
+          if (stat.isFile()) {
+            hasVideo = true;
+            videoSize = stat.size;
+          }
+        } catch {
+          // video missing
+        }
+
+        let hasSheet = false;
+        let durationSec = 0;
+        let updatedAt = '';
+        let rowCount = 0;
+        let needsFixCount = 0;
+        let okCount = 0;
+        let commentedCount = 0;
+        try {
+          const raw = await fsp.readFile(sheetPath, 'utf8');
+          const parsed = JSON.parse(raw) as Partial<DirectionSheetRecord>;
+          hasSheet = true;
+          durationSec = typeof parsed.duration_sec === 'number' ? parsed.duration_sec : 0;
+          updatedAt = typeof parsed.updated_at === 'string' ? parsed.updated_at : '';
+          if (Array.isArray(parsed.rows)) {
+            rowCount = parsed.rows.length;
+            for (const row of parsed.rows) {
+              if (row.status === 'needs_fix') needsFixCount++;
+              if (row.status === 'ok') okCount++;
+              if (typeof row.direction_comment === 'string' && row.direction_comment.trim()) {
+                commentedCount++;
+              }
+            }
+          }
+        } catch {
+          // sheet missing or invalid
+        }
+
+        let hasSrt = false;
+        try {
+          const stat = await fsp.stat(srtPath);
+          hasSrt = stat.isFile();
+        } catch {
+          // srt missing
+        }
+
+        if (hasVideo || hasSheet) {
+          results.push({
+            channel: chEntry.name,
+            episode_id: epEntry.name,
+            source: 'server',
+            has_video: hasVideo,
+            has_sheet: hasSheet,
+            has_srt: hasSrt,
+            video_size_bytes: videoSize,
+            duration_sec: durationSec,
+            updated_at: updatedAt,
+            row_count: rowCount,
+            needs_fix_count: needsFixCount,
+            ok_count: okCount,
+            commented_count: commentedCount,
+          });
+        }
+      }
+    }
+  } catch {
+    // channels root may not exist yet
+  }
+
+  results.sort((a, b) => b.episode_id.localeCompare(a.episode_id));
+  return results;
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '25mb' }));
+
+  // F-01: Scan episodes under channels/*/episodes/*
+  app.get('/api/episodes', async (_req: Request, res: Response) => {
+    try {
+      const episodes = await scanEpisodes();
+      res.json({
+        repo_root: REPO_ROOT,
+        episodes,
+      });
+    } catch (err) {
+      console.error('Failed to scan episodes:', err);
+      res.status(500).json({ error: 'エピソード一覧のスキャンに失敗しました。' });
+    }
+  });
+
+  // Read direction_sheet.json
+  app.get('/api/episodes/:channel/:episodeId/sheet', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const outputDir = resolveEpisodeOutputDir(channel, episodeId);
+    if (!outputDir) {
+      res.status(400).json({ error: '不正なチャンネルまたはエピソードIDです。' });
+      return;
+    }
+
+    const sheetPath = resolveSafeFile(outputDir, 'direction_sheet.json');
+    if (!sheetPath) {
+      res.status(400).json({ error: '不正なファイルパスです。' });
+      return;
+    }
+
+    try {
+      const content = await fsp.readFile(sheetPath, 'utf8');
+      const parsed = JSON.parse(content);
+      res.json(parsed);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        res.status(404).json({ error: 'direction_sheet.json が見つかりません。' });
+        return;
+      }
+      res.status(500).json({ error: 'シートの読み込みに失敗しました。' });
+    }
+  });
+
+  // F-07: Atomic save direction_sheet.json
+  app.put('/api/episodes/:channel/:episodeId/sheet', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const outputDir = resolveEpisodeOutputDir(channel, episodeId);
+    if (!outputDir) {
+      res.status(400).json({ error: '不正なチャンネルまたはエピソードIDです。' });
+      return;
+    }
+
+    const sheetPath = resolveSafeFile(outputDir, 'direction_sheet.json');
+    if (!sheetPath) {
+      res.status(400).json({ error: '不正なファイルパスです。' });
+      return;
+    }
+
+    const sanitized = sanitizeSheetPayload(req.body, channel, episodeId);
+    if (!sanitized) {
+      res.status(400).json({ error: 'シートデータの形式が正しくありません。' });
+      return;
+    }
+
+    try {
+      const dirStat = await fsp.stat(outputDir);
+      if (!dirStat.isDirectory()) {
+        res.status(404).json({ error: 'エピソードの output ディレクトリが見つかりません。' });
+        return;
+      }
+      await atomicWriteFile(sheetPath, JSON.stringify(sanitized, null, 2) + '\n');
+      res.json({ ok: true, updated_at: sanitized.updated_at });
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        res.status(404).json({ error: 'エピソードの output ディレクトリが見つかりません。' });
+        return;
+      }
+      console.error('Failed to save direction_sheet.json:', err);
+      res.status(500).json({ error: 'direction_sheet.json の保存に失敗しました。' });
+    }
+  });
+
+  // F-07: Export UTF-8 BOM direction_sheet.csv
+  app.post('/api/episodes/:channel/:episodeId/export-csv', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const outputDir = resolveEpisodeOutputDir(channel, episodeId);
+    if (!outputDir) {
+      res.status(400).json({ error: '不正なチャンネルまたはエピソードIDです。' });
+      return;
+    }
+
+    const sheetPath = resolveSafeFile(outputDir, 'direction_sheet.json');
+    const csvPath = resolveSafeFile(outputDir, 'direction_sheet.csv');
+    if (!sheetPath || !csvPath) {
+      res.status(400).json({ error: '不正なファイルパスです。' });
+      return;
+    }
+
+    try {
+      const dirStat = await fsp.stat(outputDir);
+      if (!dirStat.isDirectory()) {
+        res.status(404).json({ error: 'エピソードの output ディレクトリが見つかりません。' });
+        return;
+      }
+      const includeExtraColumns = Boolean(req.body?.includeExtraColumns);
+      let sheet: DirectionSheetRecord | null = null;
+
+      if (req.body?.sheet) {
+        sheet = sanitizeSheetPayload(req.body.sheet, channel, episodeId);
+      }
+      if (!sheet) {
+        const raw = await fsp.readFile(sheetPath, 'utf8');
+        sheet = sanitizeSheetPayload(JSON.parse(raw), channel, episodeId);
+      }
+      if (!sheet) {
+        res.status(400).json({ error: '書き出し対象のシートデータが無効です。' });
+        return;
+      }
+
+      const csvContent = serializeDirectionCsv(sheet, includeExtraColumns);
+      await atomicWriteFile(csvPath, csvContent);
+
+      res.json({
+        ok: true,
+        filename: 'direction_sheet.csv',
+        saved_path: `channels/${channel}/episodes/${episodeId}/output/direction_sheet.csv`,
+        csv_content: csvContent,
+      });
+    } catch (err) {
+      console.error('Failed to export CSV:', err);
+      res.status(500).json({ error: 'CSVの書き出しに失敗しました。' });
+    }
+  });
+
+  // F-10: Read subtitles.srt
+  app.get('/api/episodes/:channel/:episodeId/subtitles', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const outputDir = resolveEpisodeOutputDir(channel, episodeId);
+    if (!outputDir) {
+      res.status(400).json({ error: '不正なチャンネルまたはエピソードIDです。' });
+      return;
+    }
+
+    const srtPath = resolveSafeFile(outputDir, 'subtitles.srt');
+    if (!srtPath) {
+      res.status(400).json({ error: '不正なファイルパスです。' });
+      return;
+    }
+
+    try {
+      const content = await fsp.readFile(srtPath, 'utf8');
+      res.json({ available: true, content });
+    } catch {
+      res.json({ available: false, content: '' });
+    }
+  });
+
+  // F-02: HTTP 206 Partial Content Range streaming for final.mp4
+  app.get('/api/episodes/:channel/:episodeId/video', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const outputDir = resolveEpisodeOutputDir(channel, episodeId);
+    if (!outputDir) {
+      res.status(400).json({ error: '不正なチャンネルまたはエピソードIDです。' });
+      return;
+    }
+
+    const videoPath = resolveSafeFile(outputDir, 'final.mp4');
+    if (!videoPath) {
+      res.status(400).json({ error: '不正なファイルパスです。' });
+      return;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(videoPath);
+      if (!stat.isFile()) {
+        res.status(404).end();
+        return;
+      }
+    } catch {
+      res.status(404).json({ error: 'final.mp4 が見つかりません。' });
+      return;
+    }
+
+    const fileSize = stat.size;
+    const rangeHeader = req.headers.range;
+
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+
+      const startStr = match[1];
+      const endStr = match[2];
+      let start: number;
+      let end: number;
+
+      if (startStr === '' && endStr !== '') {
+        const suffixLen = Number.parseInt(endStr, 10);
+        start = Math.max(fileSize - suffixLen, 0);
+        end = fileSize - 1;
+      } else {
+        start = Number.parseInt(startStr, 10);
+        end = endStr ? Math.min(Number.parseInt(endStr, 10), fileSize - 1) : fileSize - 1;
+      }
+
+      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= fileSize) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': 'video/mp4',
+        'Cache-Control': 'no-cache',
+      });
+
+      const stream = fs.createReadStream(videoPath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      stream.pipe(res);
+    } else {
+      res.writeHead(200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': fileSize,
+        'Content-Type': 'video/mp4',
+        'Cache-Control': 'no-cache',
+      });
+      const stream = fs.createReadStream(videoPath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      stream.pipe(res);
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(`CutCue Studio listening on http://${HOST}:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

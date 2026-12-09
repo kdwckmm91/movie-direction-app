@@ -1,0 +1,6 @@
+{
+  "name": "CutCue Studio",
+  "description": "動画再生とディレクションシート（Beat / Cue単位）を双方向同期し、停止即コメント・タグ管理・SRT照合・v1/v2比較・フレームキャプチャ・AI修正指示出力を完結できる動画ディレクション用ローカルWebアプリ。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

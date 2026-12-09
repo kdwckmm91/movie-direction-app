@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", "Noto Sans JP", system-ui, sans-serif;
+  --font-sans: "DM Sans", "Noto Sans JP", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-studio-bg: #0B0D11;
+  --color-studio-surface: #13161C;
+  --color-studio-elevated: #1A1E26;
+  --color-studio-hover: #202632;
+  --color-studio-border: #252A36;
+  --color-studio-border-strong: #323949;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #0B0D11;
+    color: #E6EAF2;
+    font-family: var(--font-sans);
+    letter-spacing: 0.01em;
+  }
+
+  /* Custom subtle dark scrollbars for NLE studio panes */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0E1117;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #282E3B;
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #3A4254;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

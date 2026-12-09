@@ -1,0 +1,1142 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ClipboardCopy,
+  Download,
+  FolderPlus,
+  Keyboard,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import { CueSheetPane } from './components/CueSheetPane';
+import { LocalImportModal } from './components/LocalImportModal';
+import { QuickCommentDock } from './components/QuickCommentDock';
+import { ShortcutHelpModal } from './components/ShortcutHelpModal';
+import { VideoStage } from './components/VideoStage';
+import {
+  exportServerCsv,
+  fetchServerEpisodes,
+  fetchServerSheet,
+  fetchServerSubtitles,
+  getServerVideoUrl,
+  loadLocalSheetDraft,
+  saveLocalSheetDraft,
+  saveServerSheet,
+} from './services/directionApi';
+import type {
+  CompareLayoutMode,
+  DirectionRow,
+  DirectionSheet,
+  EpisodeSummary,
+  FilterMode,
+  FrameCapture,
+  SaveState,
+  SrtEntry,
+} from './types/direction';
+import {
+  buildAiPromptMarkdown,
+  buildDirectionCsv,
+  downloadDataUrl,
+  downloadTextFile,
+  findActiveCueIndex,
+  formatTimecode,
+  parseSrt,
+} from './utils/directionUtils';
+
+interface ToastState {
+  id: number;
+  message: string;
+  tone: 'info' | 'success' | 'warning';
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+function episodeKey(ep: Pick<EpisodeSummary, 'source' | 'channel' | 'episode_id'>): string {
+  return `${ep.source}::${ep.channel}::${ep.episode_id}`;
+}
+
+export default function App() {
+  const [episodes, setEpisodes] = useState<EpisodeSummary[]>([]);
+  const [selectedEpKey, setSelectedEpKey] = useState<string>('');
+  const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [sheet, setSheet] = useState<DirectionSheet | null>(null);
+  const [isLoadingSheet, setIsLoadingSheet] = useState(false);
+  const [srtEntries, setSrtEntries] = useState<SrtEntry[]>([]);
+
+  // Video & Sync State
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const compareVideoRef = useRef<HTMLVideoElement | null>(null);
+  const commentInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1.0);
+  const [volume, setVolume] = useState(0.8);
+  const [isMuted, setIsMuted] = useState(false);
+  const [activeRowIndex, setActiveRowIndex] = useState(0);
+
+  // Phase 2 Review Features
+  const [showSrtOverlay, setShowSrtOverlay] = useState(false);
+  const [compareMode, setCompareMode] = useState<CompareLayoutMode>('off');
+  const [compareEpisode, setCompareEpisode] = useState<EpisodeSummary | null>(null);
+  const [customCompareUrl, setCustomCompareUrl] = useState<string | null>(null);
+  const [abShowingCompare, setAbShowingCompare] = useState(false);
+
+  // Filters & Export
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [selectedTagFilter, setSelectedTagFilter] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [includeExtraCsvColumns, setIncludeExtraCsvColumns] = useState(false);
+
+  // Persistence
+  const [saveState, setSaveState] = useState<SaveState>('saved');
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const latestSheetRef = useRef<DirectionSheet | null>(null);
+
+  // Modals & Feedback
+  const [isLocalImportOpen, setIsLocalImportOpen] = useState(false);
+  const [isShortcutHelpOpen, setIsShortcutHelpOpen] = useState(false);
+  const [promptPreviewText, setPromptPreviewText] = useState<string | null>(null);
+  const [previewCapture, setPreviewCapture] = useState<FrameCapture | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback(
+    (
+      message: string,
+      tone: ToastState['tone'] = 'info',
+      action?: { label: string; onClick: () => void }
+    ) => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      setToast({
+        id: Date.now(),
+        message,
+        tone,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+      }, 3600);
+    },
+    []
+  );
+
+  const selectedEpisode = useMemo(
+    () => episodes.find((ep) => episodeKey(ep) === selectedEpKey) ?? null,
+    [episodes, selectedEpKey]
+  );
+
+  const compareCandidates = useMemo(() => {
+    if (!selectedEpisode) return [];
+    return episodes.filter(
+      (ep) =>
+        episodeKey(ep) !== episodeKey(selectedEpisode) &&
+        ep.has_video &&
+        (ep.channel === selectedEpisode.channel || ep.source === 'local')
+    );
+  }, [episodes, selectedEpisode]);
+
+  const activeVideoUrl = useMemo(() => {
+    if (!selectedEpisode || !selectedEpisode.has_video) return '';
+    if (selectedEpisode.source === 'local') {
+      return selectedEpisode.local_video_url ?? '';
+    }
+    return getServerVideoUrl(selectedEpisode.channel, selectedEpisode.episode_id);
+  }, [selectedEpisode]);
+
+  const compareVideoUrl = useMemo(() => {
+    if (customCompareUrl) return customCompareUrl;
+    if (!compareEpisode || !compareEpisode.has_video) return null;
+    if (compareEpisode.source === 'local') {
+      return compareEpisode.local_video_url ?? null;
+    }
+    return getServerVideoUrl(compareEpisode.channel, compareEpisode.episode_id);
+  }, [compareEpisode, customCompareUrl]);
+
+  // Initial scan of server episodes (F-01)
+  const loadEpisodesList = useCallback(async () => {
+    setIsLoadingEpisodes(true);
+    setLoadError(null);
+    try {
+      const data = await fetchServerEpisodes();
+      setEpisodes((prev) => {
+        const locals = prev.filter((e) => e.source === 'local');
+        return [...locals, ...data.episodes];
+      });
+      setSelectedEpKey((prev) => {
+        if (prev) return prev;
+        if (data.episodes.length > 0) return episodeKey(data.episodes[0]);
+        return '';
+      });
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'エピソードの読み込みに失敗しました。');
+    } finally {
+      setIsLoadingEpisodes(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadEpisodesList();
+  }, [loadEpisodesList]);
+
+  // Keep latestSheetRef synced
+  useEffect(() => {
+    latestSheetRef.current = sheet;
+  }, [sheet]);
+
+  // Load selected episode's sheet and subtitles
+  useEffect(() => {
+    if (!selectedEpisode) return;
+
+    let cancelled = false;
+    setIsLoadingSheet(true);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setActiveRowIndex(0);
+    setCompareMode('off');
+    setAbShowingCompare(false);
+    setCustomCompareUrl(null);
+    setSaveState('saved');
+
+    const epCandidates = episodes.filter(
+      (ep) => episodeKey(ep) !== episodeKey(selectedEpisode) && ep.has_video
+    );
+    setCompareEpisode(epCandidates[0] ?? null);
+
+    const loadData = async () => {
+      try {
+        if (selectedEpisode.source === 'local') {
+          const draft = loadLocalSheetDraft(episodeKey(selectedEpisode));
+          const localSheet = draft ?? selectedEpisode.local_sheet ?? null;
+          if (!cancelled) {
+            setSheet(localSheet);
+            setDuration(localSheet?.duration_sec ?? 0);
+            setLastSavedAt(localSheet?.updated_at ?? null);
+            setSrtEntries(parseSrt(selectedEpisode.local_srt_content ?? ''));
+          }
+        } else {
+          const [loadedSheet, srtRes] = await Promise.all([
+            fetchServerSheet(selectedEpisode.channel, selectedEpisode.episode_id),
+            fetchServerSubtitles(selectedEpisode.channel, selectedEpisode.episode_id),
+          ]);
+          if (!cancelled) {
+            setSheet(loadedSheet);
+            setDuration(loadedSheet.duration_sec || 0);
+            setLastSavedAt(loadedSheet.updated_at || null);
+            setSrtEntries(srtRes.available ? parseSrt(srtRes.content) : []);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          showToast(
+            err instanceof Error ? err.message : 'シートの読み込みに失敗しました',
+            'warning'
+          );
+          setSheet(null);
+          setSrtEntries([]);
+        }
+      } finally {
+        if (!cancelled) setIsLoadingSheet(false);
+      }
+    };
+
+    loadData();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedEpKey]);
+
+  // High-frequency playback synchronization (F-03)
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+
+    const tick = () => {
+      const vid = videoRef.current;
+      if (vid) {
+        const t = vid.currentTime;
+        setCurrentTime(t);
+        const rows = latestSheetRef.current?.rows;
+        if (rows && rows.length > 0) {
+          const idx = findActiveCueIndex(rows, t);
+          if (idx >= 0) {
+            setActiveRowIndex((prev) => (prev === idx ? prev : idx));
+          }
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying]);
+
+  // Sync playback rate & volume to HTMLVideoElement
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.playbackRate = playbackRate;
+  }, [playbackRate, activeVideoUrl]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.volume = volume;
+    vid.muted = isMuted;
+  }, [volume, isMuted, activeVideoUrl]);
+
+  // Persist helper (Server PUT or LocalStorage)
+  const persistSheetNow = useCallback(
+    async (targetSheet: DirectionSheet, ep: EpisodeSummary) => {
+      setSaveState('saving');
+      try {
+        if (ep.source === 'local') {
+          const stamped = { ...targetSheet, updated_at: new Date().toISOString() };
+          saveLocalSheetDraft(episodeKey(ep), stamped);
+          setLastSavedAt(stamped.updated_at);
+          setSaveState('saved');
+        } else {
+          const res = await saveServerSheet(ep.channel, ep.episode_id, targetSheet);
+          setLastSavedAt(res.updated_at);
+          setSaveState('saved');
+        }
+        // Keep episode counts synced
+        const needsFixCount = targetSheet.rows.filter((r) => r.status === 'needs_fix').length;
+        const okCount = targetSheet.rows.filter((r) => r.status === 'ok').length;
+        const commentedCount = targetSheet.rows.filter(
+          (r) => r.direction_comment.trim().length > 0
+        ).length;
+        setEpisodes((prev) =>
+          prev.map((item) =>
+            episodeKey(item) === episodeKey(ep)
+              ? {
+                  ...item,
+                  needs_fix_count: needsFixCount,
+                  ok_count: okCount,
+                  commented_count: commentedCount,
+                  local_sheet: item.source === 'local' ? targetSheet : item.local_sheet,
+                }
+              : item
+          )
+        );
+      } catch (err) {
+        console.error('Save failed:', err);
+        setSaveState('error');
+        showToast('自動保存に失敗しました。再試行またはJSONダウンロードをご利用ください。', 'warning');
+      }
+    },
+    [showToast]
+  );
+
+  // Schedule 500ms debounced auto-save (F-07)
+  const scheduleSave = useCallback(
+    (nextSheet: DirectionSheet) => {
+      if (!selectedEpisode) return;
+      setSaveState('dirty');
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      const epSnapshot = selectedEpisode;
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        persistSheetNow(nextSheet, epSnapshot);
+      }, 500);
+    },
+    [selectedEpisode, persistSheetNow]
+  );
+
+  // Flush save before switching episode
+  const handleSelectEpisodeKey = (nextKey: string) => {
+    if (saveTimerRef.current && latestSheetRef.current && selectedEpisode) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      persistSheetNow(latestSheetRef.current, selectedEpisode);
+    }
+    setSelectedEpKey(nextKey);
+  };
+
+  const handleUpdateRow = useCallback(
+    (rowId: string, patch: Partial<DirectionRow>) => {
+      setSheet((prev) => {
+        if (!prev) return prev;
+        const nextRows = prev.rows.map((r) => (r.id === rowId ? { ...r, ...patch } : r));
+        const nextSheet: DirectionSheet = {
+          ...prev,
+          rows: nextRows,
+        };
+        scheduleSave(nextSheet);
+        return nextSheet;
+      });
+    },
+    [scheduleSave]
+  );
+
+  const handleSeek = useCallback(
+    (timeSec: number) => {
+      const vid = videoRef.current;
+      const maxDur = vid && Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : duration || 60;
+      const clamped = Math.min(Math.max(0, timeSec), maxDur);
+      if (vid) {
+        vid.currentTime = clamped;
+      }
+      if (compareVideoRef.current && compareMode !== 'off') {
+        compareVideoRef.current.currentTime = clamped;
+      }
+      setCurrentTime(clamped);
+      const rows = latestSheetRef.current?.rows;
+      if (rows && rows.length > 0) {
+        const idx = findActiveCueIndex(rows, clamped);
+        if (idx >= 0) setActiveRowIndex(idx);
+      }
+    },
+    [duration, compareMode]
+  );
+
+  const handleTogglePlay = useCallback(() => {
+    const vid = videoRef.current;
+    if (!vid || !activeVideoUrl) return;
+    if (vid.paused) {
+      vid.play().catch(() => {});
+    } else {
+      vid.pause();
+      // F-04: Stop & Comment — lock active cue and focus comment textarea immediately
+      const rows = latestSheetRef.current?.rows;
+      if (rows && rows.length > 0) {
+        const idx = findActiveCueIndex(rows, vid.currentTime);
+        if (idx >= 0) setActiveRowIndex(idx);
+      }
+      requestAnimationFrame(() => {
+        commentInputRef.current?.focus();
+      });
+    }
+  }, [activeVideoUrl]);
+
+  const handlePauseAndFocusComment = useCallback(() => {
+    const vid = videoRef.current;
+    if (vid && !vid.paused) {
+      vid.pause();
+    }
+    if (vid && latestSheetRef.current?.rows.length) {
+      const idx = findActiveCueIndex(latestSheetRef.current.rows, vid.currentTime);
+      if (idx >= 0) setActiveRowIndex(idx);
+    }
+    requestAnimationFrame(() => {
+      commentInputRef.current?.focus();
+    });
+  }, []);
+
+  const handleSkip = useCallback(
+    (deltaSec: number) => {
+      const current = videoRef.current?.currentTime ?? currentTime;
+      handleSeek(current + deltaSec);
+    },
+    [currentTime, handleSeek]
+  );
+
+  const handleSelectRow = useCallback(
+    (index: number) => {
+      const rows = latestSheetRef.current?.rows;
+      if (!rows || index < 0 || index >= rows.length) return;
+      setActiveRowIndex(index);
+      const targetSec = rows[index].start_sec;
+      const vid = videoRef.current;
+      if (vid) {
+        vid.currentTime = targetSec;
+      }
+      if (compareVideoRef.current && compareMode !== 'off') {
+        compareVideoRef.current.currentTime = targetSec;
+      }
+      setCurrentTime(targetSec);
+    },
+    [compareMode]
+  );
+
+  const handleJumpStep = useCallback(
+    (delta: number) => {
+      const rows = latestSheetRef.current?.rows;
+      if (!rows || rows.length === 0) return;
+      const next = Math.min(rows.length - 1, Math.max(0, activeRowIndex + delta));
+      handleSelectRow(next);
+    },
+    [activeRowIndex, handleSelectRow]
+  );
+
+  const handleMarkOkAndNext = useCallback(() => {
+    const rows = latestSheetRef.current?.rows;
+    if (!rows || activeRowIndex < 0 || activeRowIndex >= rows.length) return;
+    const current = rows[activeRowIndex];
+    handleUpdateRow(current.id, { status: 'ok' });
+    if (activeRowIndex < rows.length - 1) {
+      handleSelectRow(activeRowIndex + 1);
+      showToast(`${current.beat_id}#${current.cue_index} を OK にし、次の Cue へ移動しました`, 'success');
+    } else {
+      showToast(`${current.beat_id}#${current.cue_index} を OK にしました（最後の Cue です）`, 'success');
+    }
+  }, [activeRowIndex, handleUpdateRow, handleSelectRow, showToast]);
+
+  const handleCommitComment = useCallback(
+    (resumePlay: boolean) => {
+      commentInputRef.current?.blur();
+      if (saveTimerRef.current && latestSheetRef.current && selectedEpisode) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        persistSheetNow(latestSheetRef.current, selectedEpisode);
+      }
+      if (resumePlay && videoRef.current && videoRef.current.paused) {
+        videoRef.current.play().catch(() => {});
+      }
+      showToast('コメントを確定しました', 'success');
+    },
+    [selectedEpisode, persistSheetNow, showToast]
+  );
+
+  // F-12: Capture current paused/playing frame as PNG
+  const handleCaptureFrame = useCallback(async () => {
+    const targetVideo =
+      compareMode === 'ab' && abShowingCompare && compareVideoRef.current
+        ? compareVideoRef.current
+        : videoRef.current;
+
+    if (!targetVideo || targetVideo.videoWidth === 0 || targetVideo.videoHeight === 0) {
+      showToast('動画フレームがまだ読み込まれていません', 'warning');
+      return;
+    }
+
+    const rows = latestSheetRef.current?.rows;
+    if (!rows || activeRowIndex < 0 || activeRowIndex >= rows.length) return;
+    const activeRow = rows[activeRowIndex];
+
+    const maxW = 960;
+    const scale = Math.min(1, maxW / targetVideo.videoWidth);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(targetVideo.videoWidth * scale);
+    canvas.height = Math.round(targetVideo.videoHeight * scale);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.drawImage(targetVideo, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/png');
+    const ts = targetVideo.currentTime;
+    const newCapture: FrameCapture = {
+      id: `cap_${Date.now()}`,
+      timestamp_sec: ts,
+      data_url: dataUrl,
+      label: `${activeRow.beat_id}_${formatTimecode(ts, true).replace(/[:.]/g, '-')}.png`,
+    };
+
+    const existing = activeRow.captures ?? [];
+    handleUpdateRow(activeRow.id, {
+      captures: [...existing.slice(-5), newCapture],
+    });
+
+    // Also attempt copying PNG directly to clipboard
+    let copiedClipboard = false;
+    try {
+      if (navigator.clipboard && 'ClipboardItem' in window) {
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/png')
+        );
+        if (blob) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          copiedClipboard = true;
+        }
+      }
+    } catch {
+      // Clipboard image write may be restricted in sandboxed iframes
+    }
+
+    showToast(
+      copiedClipboard
+        ? `フレーム静止画（${formatTimecode(ts, true)}）をクリップボードにコピー＆Cueへ添付しました`
+        : `フレーム静止画（${formatTimecode(ts, true)}）を現在Cueへ添付しました`,
+      'success'
+    );
+  }, [compareMode, abShowingCompare, activeRowIndex, handleUpdateRow, showToast]);
+
+  const handleCopyCapture = useCallback(
+    async (capture: FrameCapture) => {
+      try {
+        const res = await fetch(capture.data_url);
+        const blob = await res.blob();
+        if (navigator.clipboard && 'ClipboardItem' in window) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          showToast('フレーム静止画をクリップボードにコピーしました', 'success');
+          return;
+        }
+      } catch {
+        // Fallback to download
+      }
+      downloadDataUrl(capture.label || 'frame.png', capture.data_url);
+      showToast('クリップボード制限のためPNGをダウンロードしました', 'info');
+    },
+    [showToast]
+  );
+
+  const handleRemoveCapture = useCallback(
+    (rowId: string, captureId: string) => {
+      const target = latestSheetRef.current?.rows.find((r) => r.id === rowId);
+      if (!target) return;
+      handleUpdateRow(rowId, {
+        captures: (target.captures ?? []).filter((c) => c.id !== captureId),
+      });
+    },
+    [handleUpdateRow]
+  );
+
+  // F-08: 1-Click AI Revision Prompt Copy
+  const handleCopyAiPrompt = useCallback(async () => {
+    if (!sheet) return;
+    const { markdown, count } = buildAiPromptMarkdown(sheet);
+    try {
+      await navigator.clipboard.writeText(markdown);
+      showToast(
+        count > 0
+          ? `修正指示プロンプト（${count}件のCue）をコピーしました`
+          : '対象Cueが0件ですがテンプレートをコピーしました',
+        'success',
+        {
+          label: '内容を確認',
+          onClick: () => setPromptPreviewText(markdown),
+        }
+      );
+    } catch {
+      setPromptPreviewText(markdown);
+      showToast('クリップボード自動コピーが制限されているためプレビューを開きました', 'info');
+    }
+  }, [sheet, showToast]);
+
+  // F-07: Export UTF-8 BOM CSV
+  const handleExportCsv = useCallback(async () => {
+    if (!sheet || !selectedEpisode) return;
+    try {
+      if (selectedEpisode.source === 'server') {
+        const res = await exportServerCsv(
+          selectedEpisode.channel,
+          selectedEpisode.episode_id,
+          sheet,
+          includeExtraCsvColumns
+        );
+        downloadTextFile(
+          `${selectedEpisode.episode_id}_direction_sheet.csv`,
+          res.csv_content,
+          'text/csv;charset=utf-8'
+        );
+        showToast(`${res.saved_path} を上書き保存＆ダウンロードしました`, 'success');
+      } else {
+        const csvContent = buildDirectionCsv(sheet, includeExtraCsvColumns);
+        downloadTextFile(
+          `${sheet.episode_id}_direction_sheet.csv`,
+          csvContent,
+          'text/csv;charset=utf-8'
+        );
+        showToast('direction_sheet.csv（UTF-8 BOM）をダウンロードしました', 'success');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'CSV書き出しに失敗しました', 'warning');
+    }
+  }, [sheet, selectedEpisode, includeExtraCsvColumns, showToast]);
+
+  const handleDownloadJson = useCallback(() => {
+    if (!sheet) return;
+    const content = JSON.stringify({ ...sheet, updated_at: new Date().toISOString() }, null, 2) + '\n';
+    downloadTextFile(
+      `${sheet.episode_id}_direction_sheet.json`,
+      content,
+      'application/json;charset=utf-8'
+    );
+    showToast('direction_sheet.json をダウンロードしました', 'success');
+  }, [sheet, showToast]);
+
+  // Local browser import handler
+  const handleImportEpisode = (imported: EpisodeSummary, compareUrl?: string | null) => {
+    const key = episodeKey(imported);
+    setEpisodes((prev) => {
+      const filtered = prev.filter((item) => episodeKey(item) !== key);
+      return [imported, ...filtered];
+    });
+    setSelectedEpKey(key);
+    if (compareUrl) {
+      setCustomCompareUrl(compareUrl);
+      setCompareMode('ab');
+    }
+    showToast(`ローカルエピソード「${imported.episode_id}」を読み込みました`, 'success');
+  };
+
+  // Section 5.2: Keyboard-first shortcuts with strict text-input & IME guard
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+
+      if (e.key === 'Escape') {
+        if (previewCapture) {
+          setPreviewCapture(null);
+          return;
+        }
+        if (promptPreviewText) {
+          setPromptPreviewText(null);
+          return;
+        }
+        if (isLocalImportOpen) {
+          setIsLocalImportOpen(false);
+          return;
+        }
+        if (isShortcutHelpOpen) {
+          setIsShortcutHelpOpen(false);
+          return;
+        }
+      }
+
+      if (isLocalImportOpen || isShortcutHelpOpen || promptPreviewText || previewCapture) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isTextInput =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      if (isTextInput) {
+        // Inside inputs, only Cmd/Ctrl+Enter and Esc are handled locally by the textarea
+        return;
+      }
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleTogglePlay();
+      } else if (e.key === 'c' || e.key === 'C') {
+        e.preventDefault();
+        handlePauseAndFocusComment();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleSkip(e.shiftKey ? -5 : -1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleSkip(e.shiftKey ? 5 : 1);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        handleJumpStep(-1);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        handleJumpStep(1);
+      } else if (e.key === 'o' || e.key === 'O') {
+        e.preventDefault();
+        handleMarkOkAndNext();
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setIsShortcutHelpOpen(true);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    isLocalImportOpen,
+    isShortcutHelpOpen,
+    promptPreviewText,
+    previewCapture,
+    handleTogglePlay,
+    handlePauseAndFocusComment,
+    handleSkip,
+    handleJumpStep,
+    handleMarkOkAndNext,
+  ]);
+
+  const rows = sheet?.rows ?? [];
+  const activeRow = activeRowIndex >= 0 && activeRowIndex < rows.length ? rows[activeRowIndex] : null;
+  const actionableCount = useMemo(
+    () =>
+      rows.filter((r) => r.status === 'needs_fix' || r.direction_comment.trim().length > 0).length,
+    [rows]
+  );
+
+  return (
+    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0B0D11] text-[#E6EAF2]">
+      {/* Strict 1-Row, 3-Zone Top Navigation Bar */}
+      <header className="h-13 shrink-0 px-5 border-b border-[#222733] bg-[#0F1218] flex items-center justify-between gap-8">
+        {/* Zone 1: Single-line Brand Wordmark */}
+        <div
+          className="text-[15px] font-semibold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0"
+          style={{ fontFamily: 'var(--font-display)' }}
+        >
+          CutCue Studio
+        </div>
+
+        {/* Zone 2: Episode Switcher & Clean Workspace Actions */}
+        <nav className="flex items-center gap-5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <select
+              aria-label="エピソード選択"
+              value={selectedEpKey}
+              onChange={(e) => handleSelectEpisodeKey(e.target.value)}
+              disabled={isLoadingEpisodes || episodes.length === 0}
+              className="h-8 max-w-[340px] px-2.5 rounded-md bg-[#161A23] border border-[#2A3140] hover:border-[#3A4357] focus:border-blue-500 outline-none text-xs font-mono text-[#E6EAF2] truncate cursor-pointer"
+            >
+              {episodes.length === 0 ? (
+                <option value="">エピソードなし</option>
+              ) : (
+                episodes.map((ep) => {
+                  const key = episodeKey(ep);
+                  const prefix = ep.source === 'local' ? '[ローカル] ' : `${ep.channel} / `;
+                  return (
+                    <option key={key} value={key} className="bg-[#13161C]">
+                      {prefix}
+                      {ep.episode_id}
+                    </option>
+                  );
+                })
+              )}
+            </select>
+
+            <button
+              type="button"
+              onClick={loadEpisodesList}
+              title="ローカルディレクトリを再スキャン"
+              className="h-8 w-8 rounded-md text-[#8B94A6] hover:text-white hover:bg-[#1A1F2B] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingEpisodes ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setIsLocalImportOpen(true)}
+            className="text-xs font-medium text-[#A3AEBF] hover:text-white transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>ローカル読込</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsShortcutHelpOpen(true)}
+            className="hidden sm:inline-flex text-xs font-medium text-[#A3AEBF] hover:text-white transition-colors items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Keyboard className="w-3.5 h-3.5" />
+            <span>ショートカット</span>
+          </button>
+        </nav>
+
+        {/* Zone 3: Single Primary Action CTA (F-08) */}
+        <div className="shrink-0">
+          <button
+            type="button"
+            onClick={handleCopyAiPrompt}
+            disabled={!sheet}
+            className="h-8 px-3.5 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ClipboardCopy className="w-3.5 h-3.5" />
+            <span>
+              AI指示文コピー
+              {actionableCount > 0 ? ` (${actionableCount})` : ''}
+            </span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main 2-Pane Studio Workspace */}
+      {loadError && episodes.length === 0 ? (
+        <main className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+          <p className="text-sm font-medium text-amber-300">{loadError}</p>
+          <p className="text-xs text-[#8B94A6] mt-1">
+            ローカルファイルを直接読み込んでレビューを開始することもできます。
+          </p>
+          <div className="mt-4 flex items-center gap-3">
+            <button
+              type="button"
+              onClick={loadEpisodesList}
+              className="h-8 px-3.5 rounded-md bg-[#1B202C] hover:bg-[#252C3C] border border-[#2E3647] text-xs text-white cursor-pointer"
+            >
+              再読み込み
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsLocalImportOpen(true)}
+              className="h-8 px-3.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white cursor-pointer"
+            >
+              ローカルファイルを読み込む
+            </button>
+          </div>
+        </main>
+      ) : (
+        <main className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+          {/* Left Pane (~58%): Video Player + Timeline + Quick Comment Dock */}
+          <div className="lg:w-[58%] flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-[#222733]">
+            <VideoStage
+              videoRef={videoRef}
+              compareVideoRef={compareVideoRef}
+              videoUrl={activeVideoUrl}
+              episodeLabel={selectedEpisode?.episode_id ?? ''}
+              rows={rows}
+              activeRowIndex={activeRowIndex}
+              currentTime={currentTime}
+              duration={duration}
+              isPlaying={isPlaying}
+              playbackRate={playbackRate}
+              volume={volume}
+              isMuted={isMuted}
+              showSrtOverlay={showSrtOverlay}
+              srtEntries={srtEntries}
+              compareMode={compareMode}
+              compareEpisode={compareEpisode}
+              compareVideoUrl={compareVideoUrl}
+              compareCandidates={compareCandidates}
+              abShowingCompare={abShowingCompare}
+              onTogglePlay={handleTogglePlay}
+              onSeek={handleSeek}
+              onSkip={handleSkip}
+              onChangePlaybackRate={setPlaybackRate}
+              onChangeVolume={(v) => {
+                setVolume(v);
+                if (v > 0 && isMuted) setIsMuted(false);
+              }}
+              onToggleMute={() => setIsMuted((m) => !m)}
+              onToggleSrtOverlay={() => setShowSrtOverlay((s) => !s)}
+              onChangeCompareMode={(mode) => {
+                setCompareMode(mode);
+                if (mode === 'off') setAbShowingCompare(false);
+              }}
+              onSelectCompareEpisode={(ep) => {
+                setCustomCompareUrl(null);
+                setCompareEpisode(ep);
+              }}
+              onToggleAbView={() => setAbShowingCompare((b) => !b)}
+              onCaptureFrame={handleCaptureFrame}
+              onVideoLoadedMetadata={(dur) => setDuration(dur)}
+              onVideoTimeUpdate={(t) => {
+                if (!isPlaying) {
+                  setCurrentTime(t);
+                  if (rows.length > 0) {
+                    const idx = findActiveCueIndex(rows, t);
+                    if (idx >= 0) setActiveRowIndex(idx);
+                  }
+                }
+              }}
+              onVideoPlayStateChange={setIsPlaying}
+              onJumpToRow={handleSelectRow}
+            />
+
+            {isLoadingSheet ? (
+              <div className="flex-1 p-4 space-y-3 bg-[#0F1218]">
+                <div className="h-6 w-1/3 rounded bg-[#181C26] animate-pulse" />
+                <div className="h-14 w-full rounded bg-[#181C26] animate-pulse" />
+                <div className="h-24 w-full rounded bg-[#181C26] animate-pulse" />
+              </div>
+            ) : (
+              <QuickCommentDock
+                row={activeRow}
+                rowIndex={activeRowIndex}
+                totalRows={rows.length}
+                commentInputRef={commentInputRef}
+                showSrtComparison={showSrtOverlay}
+                srtEntries={srtEntries}
+                onUpdateRow={handleUpdateRow}
+                onMarkOkAndNext={handleMarkOkAndNext}
+                onJumpStep={handleJumpStep}
+                onCaptureFrame={handleCaptureFrame}
+                onRemoveCapture={handleRemoveCapture}
+                onCopyCapture={handleCopyCapture}
+                onDownloadCapture={(cap) => downloadDataUrl(cap.label || 'frame.png', cap.data_url)}
+                onPreviewCapture={setPreviewCapture}
+                onCommitComment={handleCommitComment}
+              />
+            )}
+          </div>
+
+          {/* Right Pane (~42%): Synchronized Direction Cue Sheet */}
+          <div className="lg:w-[42%] flex-1 lg:flex-initial min-h-0 flex flex-col">
+            {isLoadingSheet ? (
+              <div className="p-4 space-y-3 bg-[#11141B] h-full">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="h-20 rounded bg-[#171B24] animate-pulse" />
+                ))}
+              </div>
+            ) : (
+              <CueSheetPane
+                rows={rows}
+                activeRowIndex={activeRowIndex}
+                isPlaying={isPlaying}
+                filterMode={filterMode}
+                selectedTagFilter={selectedTagFilter}
+                searchQuery={searchQuery}
+                saveState={saveState}
+                lastSavedAt={lastSavedAt}
+                includeExtraCsvColumns={includeExtraCsvColumns}
+                isLocalMode={selectedEpisode?.source === 'local'}
+                onChangeFilterMode={setFilterMode}
+                onChangeTagFilter={setSelectedTagFilter}
+                onChangeSearchQuery={setSearchQuery}
+                onSelectRow={handleSelectRow}
+                onQuickMarkOk={(rowId) => handleUpdateRow(rowId, { status: 'ok' })}
+                onRetrySave={() => {
+                  if (latestSheetRef.current && selectedEpisode) {
+                    persistSheetNow(latestSheetRef.current, selectedEpisode);
+                  }
+                }}
+                onToggleExtraCsvColumns={() => setIncludeExtraCsvColumns((v) => !v)}
+                onExportCsv={handleExportCsv}
+                onDownloadJson={handleDownloadJson}
+              />
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* Local Import Modal */}
+      <LocalImportModal
+        isOpen={isLocalImportOpen}
+        onClose={() => setIsLocalImportOpen(false)}
+        onImportEpisode={handleImportEpisode}
+      />
+
+      {/* Keyboard Shortcuts Modal */}
+      <ShortcutHelpModal
+        isOpen={isShortcutHelpOpen}
+        onClose={() => setIsShortcutHelpOpen(false)}
+      />
+
+      {/* AI Prompt Markdown Preview Modal */}
+      {promptPreviewText !== null && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setPromptPreviewText(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[82vh] rounded-lg bg-[#13161C] border border-[#2A3140] shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[#222733] flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F1F5F9]">AI修正指示プロンプト（Markdown）</h2>
+              <button
+                type="button"
+                onClick={() => setPromptPreviewText(null)}
+                aria-label="閉じる"
+                className="h-7 w-7 rounded text-[#8B94A6] hover:text-white hover:bg-[#1E2430] flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <pre className="flex-1 overflow-auto p-5 text-xs font-mono leading-relaxed text-[#E2E8F0] bg-[#0B0D11] whitespace-pre-wrap">
+              {promptPreviewText}
+            </pre>
+            <div className="px-5 py-3 border-t border-[#222733] bg-[#0F1218] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPromptPreviewText(null)}
+                className="h-8 px-3 rounded-md text-xs text-[#94A3B8] hover:text-white cursor-pointer"
+              >
+                閉じる
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(promptPreviewText).catch(() => {});
+                  showToast('Markdownをコピーしました', 'success');
+                }}
+                className="h-8 px-3.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>もう一度コピー</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Frame Capture Lightbox Modal */}
+      {previewCapture && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-6"
+          onClick={() => setPreviewCapture(null)}
+        >
+          <div
+            className="max-w-4xl w-full rounded-lg bg-[#13161C] border border-[#2A3140] overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-2.5 border-b border-[#222733] flex items-center justify-between">
+              <span className="text-xs font-mono tabular-nums text-[#E2E8F0]">
+                {previewCapture.label} · {formatTimecode(previewCapture.timestamp_sec, true)}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleCopyCapture(previewCapture)}
+                  className="h-7 px-2.5 rounded bg-[#1D2330] hover:bg-[#272F40] text-xs text-[#E2E8F0] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <ClipboardCopy className="w-3.5 h-3.5" />
+                  <span>PNGコピー</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadDataUrl(previewCapture.label || 'frame.png', previewCapture.data_url)
+                  }
+                  className="h-7 px-2.5 rounded bg-blue-600 hover:bg-blue-500 text-xs text-white inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>ダウンロード</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewCapture(null)}
+                  aria-label="閉じる"
+                  className="h-7 w-7 rounded text-[#8B94A6] hover:text-white flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="bg-[#06080C] p-3 flex items-center justify-center">
+              <img
+                src={previewCapture.data_url}
+                alt="フレーム静止画プレビュー"
+                className="max-h-[72vh] w-auto object-contain rounded"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Non-intrusive Studio Toast */}
+      {toast && (
+        <div
+          key={toast.id}
+          role="status"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-md bg-[#181D28] border border-[#323B4E] shadow-xl flex items-center gap-3 text-xs text-[#F1F5F9]"
+        >
+          <span
+            className={
+              toast.tone === 'warning'
+                ? 'text-amber-300'
+                : toast.tone === 'success'
+                  ? 'text-emerald-300'
+                  : 'text-[#E6EAF2]'
+            }
+          >
+            {toast.message}
+          </span>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              onClick={() => {
+                toast.onAction?.();
+                setToast(null);
+              }}
+              className="text-blue-300 hover:text-blue-200 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+            >
+              {toast.actionLabel}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

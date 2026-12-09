@@ -1,0 +1,101 @@
+import type { DirectionSheet, EpisodeSummary } from '../types/direction';
+
+const LOCAL_DRAFT_PREFIX = 'cutcue_local_draft__';
+
+export async function fetchServerEpisodes(): Promise<{
+  repo_root: string;
+  episodes: EpisodeSummary[];
+}> {
+  const res = await fetch('/api/episodes');
+  if (!res.ok) {
+    throw new Error(`エピソード一覧の取得に失敗しました (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchServerSheet(channel: string, episodeId: string): Promise<DirectionSheet> {
+  const res = await fetch(
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/sheet`
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `シートの読み込みに失敗しました (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function saveServerSheet(
+  channel: string,
+  episodeId: string,
+  sheet: DirectionSheet
+): Promise<{ ok: boolean; updated_at: string }> {
+  const res = await fetch(
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/sheet`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sheet),
+    }
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `シートの保存に失敗しました (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function exportServerCsv(
+  channel: string,
+  episodeId: string,
+  sheet: DirectionSheet,
+  includeExtraColumns: boolean
+): Promise<{ ok: boolean; filename: string; saved_path: string; csv_content: string }> {
+  const res = await fetch(
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/export-csv`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sheet, includeExtraColumns }),
+    }
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `CSV書き出しに失敗しました (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchServerSubtitles(
+  channel: string,
+  episodeId: string
+): Promise<{ available: boolean; content: string }> {
+  const res = await fetch(
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/subtitles`
+  );
+  if (!res.ok) {
+    return { available: false, content: '' };
+  }
+  return res.json();
+}
+
+export function getServerVideoUrl(channel: string, episodeId: string): string {
+  return `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/video`;
+}
+
+export function saveLocalSheetDraft(episodeKey: string, sheet: DirectionSheet): void {
+  try {
+    localStorage.setItem(LOCAL_DRAFT_PREFIX + episodeKey, JSON.stringify(sheet));
+  } catch {
+    // Ignore quota errors if large frame captures exceed localStorage
+  }
+}
+
+export function loadLocalSheetDraft(episodeKey: string): DirectionSheet | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_DRAFT_PREFIX + episodeKey);
+    if (!raw) return null;
+    return JSON.parse(raw) as DirectionSheet;
+  } catch {
+    return null;
+  }
+}
