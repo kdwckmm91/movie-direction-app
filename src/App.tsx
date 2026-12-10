@@ -55,9 +55,33 @@ function episodeKey(ep: Pick<EpisodeSummary, 'source' | 'channel' | 'episode_id'
   return `${ep.source}::${ep.channel}::${ep.episode_id}`;
 }
 
+const LAYOUT_PREFS_KEY = 'cutcue_layout_prefs_v1';
+const DEFAULT_LEFT_PANE_PCT = 58;
+const DEFAULT_VIDEO_HEIGHT_VH = 44;
+
+function loadLayoutPrefs(): { leftPanePct: number; videoHeightVh: number } {
+  try {
+    const raw = localStorage.getItem(LAYOUT_PREFS_KEY);
+    if (!raw) return { leftPanePct: DEFAULT_LEFT_PANE_PCT, videoHeightVh: DEFAULT_VIDEO_HEIGHT_VH };
+    const parsed = JSON.parse(raw) as Partial<{ leftPanePct: number; videoHeightVh: number }>;
+    const leftPanePct =
+      typeof parsed.leftPanePct === 'number' && Number.isFinite(parsed.leftPanePct)
+        ? Math.min(78, Math.max(36, parsed.leftPanePct))
+        : DEFAULT_LEFT_PANE_PCT;
+    const videoHeightVh =
+      typeof parsed.videoHeightVh === 'number' && Number.isFinite(parsed.videoHeightVh)
+        ? Math.min(74, Math.max(20, parsed.videoHeightVh))
+        : DEFAULT_VIDEO_HEIGHT_VH;
+    return { leftPanePct, videoHeightVh };
+  } catch {
+    return { leftPanePct: DEFAULT_LEFT_PANE_PCT, videoHeightVh: DEFAULT_VIDEO_HEIGHT_VH };
+  }
+}
+
 export default function App() {
   const [episodes, setEpisodes] = useState<EpisodeSummary[]>([]);
   const [selectedEpKey, setSelectedEpKey] = useState<string>('');
+  const [episodeReloadNonce, setEpisodeReloadNonce] = useState<number>(0);
   const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -104,6 +128,77 @@ export default function App() {
   const [previewCapture, setPreviewCapture] = useState<FrameCapture | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  // Adjustable Video Area & Pane Layout State
+  const initialLayout = useMemo(() => loadLayoutPrefs(), []);
+  const [leftPanePct, setLeftPanePct] = useState<number>(initialLayout.leftPanePct);
+  const [videoHeightVh, setVideoHeightVh] = useState<number>(initialLayout.videoHeightVh);
+  const [isVideoExpanded, setIsVideoExpanded] = useState(false);
+  const [isResizingPane, setIsResizingPane] = useState(false);
+  const preExpandLayoutRef = useRef<{ leftPanePct: number; videoHeightVh: number } | null>(null);
+  const workspaceRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        LAYOUT_PREFS_KEY,
+        JSON.stringify({ leftPanePct, videoHeightVh })
+      );
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [leftPanePct, videoHeightVh]);
+
+  const handleChangeVideoHeightVh = useCallback((nextVh: number) => {
+    const clamped = Math.min(74, Math.max(20, nextVh));
+    setVideoHeightVh(clamped);
+    setIsVideoExpanded(false);
+  }, []);
+
+  const handleResetVideoHeight = useCallback(() => {
+    setVideoHeightVh(DEFAULT_VIDEO_HEIGHT_VH);
+    setIsVideoExpanded(false);
+  }, []);
+
+  const handleToggleExpandVideo = useCallback(() => {
+    if (!isVideoExpanded) {
+      preExpandLayoutRef.current = { leftPanePct, videoHeightVh };
+      setLeftPanePct(74);
+      setVideoHeightVh(68);
+      setIsVideoExpanded(true);
+    } else {
+      const prev = preExpandLayoutRef.current ?? {
+        leftPanePct: DEFAULT_LEFT_PANE_PCT,
+        videoHeightVh: DEFAULT_VIDEO_HEIGHT_VH,
+      };
+      setLeftPanePct(prev.leftPanePct);
+      setVideoHeightVh(prev.videoHeightVh);
+      setIsVideoExpanded(false);
+    }
+  }, [isVideoExpanded, leftPanePct, videoHeightVh]);
+
+  const handlePaneResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsResizingPane(true);
+  };
+
+  const handlePaneResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isResizingPane || !workspaceRef.current) return;
+    const rect = workspaceRef.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((e.clientX - rect.left) / rect.width) * 100;
+    const clamped = Math.min(78, Math.max(36, Math.round(pct * 2) / 2));
+    setLeftPanePct(clamped);
+    setIsVideoExpanded(false);
+  };
+
+  const handlePaneResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isResizingPane) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+      setIsResizingPane(false);
+    }
+  };
 
   const showToast = useCallback(
     (
@@ -158,8 +253,8 @@ export default function App() {
     return getServerVideoUrl(compareEpisode.channel, compareEpisode.episode_id);
   }, [compareEpisode, customCompareUrl]);
 
-  // Initial scan of server episodes (F-01)
-  const loadEpisodesList = useCallback(async () => {
+  // Initial scan / manual rescan of server episodes (F-01)
+  const loadEpisodesList = useCallback(async (forceReloadCurrent = false) => {
     setIsLoadingEpisodes(true);
     setLoadError(null);
     try {
@@ -173,6 +268,9 @@ export default function App() {
         if (data.episodes.length > 0) return episodeKey(data.episodes[0]);
         return '';
       });
+      if (forceReloadCurrent) {
+        setEpisodeReloadNonce((n) => n + 1);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'エピソードの読み込みに失敗しました。');
     } finally {
@@ -181,7 +279,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadEpisodesList();
+    loadEpisodesList(false);
   }, [loadEpisodesList]);
 
   // Keep latestSheetRef synced
@@ -211,8 +309,9 @@ export default function App() {
     const loadData = async () => {
       try {
         if (selectedEpisode.source === 'local') {
-          const draft = loadLocalSheetDraft(episodeKey(selectedEpisode));
-          const localSheet = draft ?? selectedEpisode.local_sheet ?? null;
+          // Prefer the explicitly loaded local_sheet; fall back to localStorage draft only when none is attached
+          const localSheet =
+            selectedEpisode.local_sheet ?? loadLocalSheetDraft(episodeKey(selectedEpisode)) ?? null;
           if (!cancelled) {
             setSheet(localSheet);
             setDuration(localSheet?.duration_sec ?? 0);
@@ -250,7 +349,7 @@ export default function App() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedEpKey]);
+  }, [selectedEpKey, episodeReloadNonce]);
 
   // High-frequency playback synchronization (F-03)
   useEffect(() => {
@@ -655,17 +754,46 @@ export default function App() {
 
   // Local browser import handler
   const handleImportEpisode = (imported: EpisodeSummary, compareUrl?: string | null) => {
+    // Cancel any pending debounced save from the previous state so it cannot overwrite the freshly imported JSON
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+
     const key = episodeKey(imported);
+    let mergedEpisode = imported;
+
     setEpisodes((prev) => {
+      const existing = prev.find((item) => episodeKey(item) === key);
+      // If re-importing only an updated JSON for the same episode, preserve already-loaded local video/SRT
+      mergedEpisode = existing
+        ? {
+            ...imported,
+            has_video: imported.has_video || existing.has_video,
+            video_size_bytes: imported.has_video ? imported.video_size_bytes : existing.video_size_bytes,
+            local_video_url: imported.local_video_url ?? existing.local_video_url,
+            has_srt: imported.has_srt || existing.has_srt,
+            local_srt_content: imported.local_srt_content || existing.local_srt_content,
+          }
+        : imported;
       const filtered = prev.filter((item) => episodeKey(item) !== key);
-      return [imported, ...filtered];
+      return [mergedEpisode, ...filtered];
     });
+
+    // Overwrite localStorage draft immediately with the newly imported JSON so old drafts never win
+    if (imported.local_sheet) {
+      saveLocalSheetDraft(key, imported.local_sheet);
+    }
+
     setSelectedEpKey(key);
+    // Bump reload nonce so even re-importing the exact same episode_id refreshes the active sheet
+    setEpisodeReloadNonce((n) => n + 1);
+
     if (compareUrl) {
       setCustomCompareUrl(compareUrl);
       setCompareMode('ab');
     }
-    showToast(`ローカルエピソード「${imported.episode_id}」を読み込みました`, 'success');
+    showToast(`ローカルエピソード「${imported.episode_id}」を最新のJSONで読み込みました`, 'success');
   };
 
   // Section 5.2: Keyboard-first shortcuts with strict text-input & IME guard
@@ -798,8 +926,8 @@ export default function App() {
 
             <button
               type="button"
-              onClick={loadEpisodesList}
-              title="ローカルディレクトリを再スキャン"
+              onClick={() => loadEpisodesList(true)}
+              title="ローカルディレクトリと表示中シートを再読み込み"
               className="h-8 w-8 rounded-md text-[#8B94A6] hover:text-white hover:bg-[#1A1F2B] flex items-center justify-center transition-colors cursor-pointer shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoadingEpisodes ? 'animate-spin' : ''}`} />
@@ -852,7 +980,7 @@ export default function App() {
           <div className="mt-4 flex items-center gap-3">
             <button
               type="button"
-              onClick={loadEpisodesList}
+              onClick={() => loadEpisodesList(true)}
               className="h-8 px-3.5 rounded-md bg-[#1B202C] hover:bg-[#252C3C] border border-[#2E3647] text-xs text-white cursor-pointer"
             >
               再読み込み
@@ -867,9 +995,15 @@ export default function App() {
           </div>
         </main>
       ) : (
-        <main className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-          {/* Left Pane (~58%): Video Player + Timeline + Quick Comment Dock */}
-          <div className="lg:w-[58%] flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-[#222733]">
+        <main
+          ref={workspaceRef}
+          style={{ '--left-pane-width': `${leftPanePct}%` } as React.CSSProperties}
+          className={`flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden ${
+            isResizingPane ? 'select-none cursor-col-resize' : ''
+          }`}
+        >
+          {/* Left Pane (Adjustable Width): Video Player + Timeline + Quick Comment Dock */}
+          <div className="lg:w-[var(--left-pane-width)] lg:shrink-0 flex flex-col min-h-0 border-b lg:border-b-0 border-[#222733]">
             <VideoStage
               videoRef={videoRef}
               compareVideoRef={compareVideoRef}
@@ -890,6 +1024,11 @@ export default function App() {
               compareVideoUrl={compareVideoUrl}
               compareCandidates={compareCandidates}
               abShowingCompare={abShowingCompare}
+              videoHeightVh={videoHeightVh}
+              isExpanded={isVideoExpanded}
+              onChangeVideoHeightVh={handleChangeVideoHeightVh}
+              onResetVideoHeight={handleResetVideoHeight}
+              onToggleExpandVideo={handleToggleExpandVideo}
               onTogglePlay={handleTogglePlay}
               onSeek={handleSeek}
               onSkip={handleSkip}
@@ -951,8 +1090,47 @@ export default function App() {
             )}
           </div>
 
-          {/* Right Pane (~42%): Synchronized Direction Cue Sheet */}
-          <div className="lg:w-[42%] flex-1 lg:flex-initial min-h-0 flex flex-col">
+          {/* Horizontal Split Resize Handle (Desktop) */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="動画ペインとシートペインの幅を調節（ドラッグまたは左右キー、ダブルクリックでリセット）"
+            aria-valuemin={36}
+            aria-valuemax={78}
+            aria-valuenow={Math.round(leftPanePct)}
+            tabIndex={0}
+            title="ドラッグで動画ペインとシートペインの横幅を調節（ダブルクリックで標準比率へ戻す）"
+            onPointerDown={handlePaneResizePointerDown}
+            onPointerMove={handlePaneResizePointerMove}
+            onPointerUp={handlePaneResizePointerUp}
+            onDoubleClick={() => {
+              setLeftPanePct(DEFAULT_LEFT_PANE_PCT);
+              setIsVideoExpanded(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                setLeftPanePct((p) => Math.max(36, p - 2));
+                setIsVideoExpanded(false);
+              } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                setLeftPanePct((p) => Math.min(78, p + 2));
+                setIsVideoExpanded(false);
+              }
+            }}
+            className={`hidden lg:flex w-2 shrink-0 items-center justify-center border-x border-[#1E232E] cursor-col-resize select-none transition-colors group focus-visible:outline-none focus-visible:bg-blue-500/20 ${
+              isResizingPane ? 'bg-blue-500/25' : 'bg-[#0D1016] hover:bg-blue-500/15'
+            }`}
+          >
+            <div
+              className={`w-1 h-10 rounded-full transition-colors ${
+                isResizingPane ? 'bg-blue-400' : 'bg-[#2C3344] group-hover:bg-blue-400/80'
+              }`}
+            />
+          </div>
+
+          {/* Right Pane (Flexible Remaining Width): Synchronized Direction Cue Sheet */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col">
             {isLoadingSheet ? (
               <div className="p-4 space-y-3 bg-[#11141B] h-full">
                 {Array.from({ length: 6 }).map((_, i) => (

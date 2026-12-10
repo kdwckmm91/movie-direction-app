@@ -3,6 +3,8 @@ import {
   Camera,
   Captions,
   Columns2,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -40,6 +42,11 @@ interface VideoStageProps {
   compareVideoUrl: string | null;
   compareCandidates: EpisodeSummary[];
   abShowingCompare: boolean;
+  videoHeightVh: number;
+  isExpanded: boolean;
+  onChangeVideoHeightVh: (nextVh: number) => void;
+  onResetVideoHeight: () => void;
+  onToggleExpandVideo: () => void;
   onTogglePlay: () => void;
   onSeek: (timeSec: number) => void;
   onSkip: (deltaSec: number) => void;
@@ -77,6 +84,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   compareVideoUrl,
   compareCandidates,
   abShowingCompare,
+  videoHeightVh,
+  isExpanded,
+  onChangeVideoHeightVh,
+  onResetVideoHeight,
+  onToggleExpandVideo,
   onTogglePlay,
   onSeek,
   onSkip,
@@ -103,6 +115,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   } | null>(null);
   const [splitPercent, setSplitPercent] = useState(50);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [isResizingHeight, setIsResizingHeight] = useState(false);
+  const heightDragStartRef = useRef<{ startY: number; startVh: number } | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -174,26 +188,46 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     setSplitPercent(pct);
   };
 
+  const handleHeightResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsResizingHeight(true);
+    heightDragStartRef.current = { startY: e.clientY, startVh: videoHeightVh };
+  };
+
+  const handleHeightResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isResizingHeight || !heightDragStartRef.current) return;
+    const deltaY = e.clientY - heightDragStartRef.current.startY;
+    const vhDelta = (deltaY / Math.max(window.innerHeight, 480)) * 100;
+    const nextVh = Math.min(74, Math.max(20, heightDragStartRef.current.startVh + vhDelta));
+    onChangeVideoHeightVh(Math.round(nextVh * 2) / 2);
+  };
+
+  const handleHeightResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isResizingHeight) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+      setIsResizingHeight(false);
+      heightDragStartRef.current = null;
+    }
+  };
+
   const isComparing = compareMode !== 'off' && Boolean(compareVideoUrl);
 
   return (
-    <section className="flex flex-col border-b border-[#252A36] bg-[#0B0D11]">
-      {/* 16:9 Studio Viewport */}
-      <div className="relative w-full bg-[#06080C] border-b border-[#1E232E]">
+    <section className="flex flex-col shrink-0 border-b border-[#252A36] bg-[#0B0D11]">
+      {/* Adjustable 16:9 Studio Viewport */}
+      <div className="relative w-full bg-[#06080C]">
         <div
           ref={splitContainerRef}
           onPointerMove={handleSplitPointerMove}
           onPointerUp={() => setIsDraggingSplit(false)}
-          className={`relative w-full overflow-hidden select-none ${
-            compareMode === 'side_by_side' && isComparing ? 'grid grid-cols-2 gap-px bg-[#252A36]' : 'aspect-video max-h-[44vh] mx-auto'
+          style={{ height: `${videoHeightVh}vh` }}
+          className={`relative w-full min-h-[168px] overflow-hidden select-none ${
+            compareMode === 'side_by_side' && isComparing ? 'grid grid-cols-2 gap-px bg-[#252A36]' : 'mx-auto'
           }`}
         >
           {/* Primary Video Container */}
-          <div
-            className={`relative bg-[#06080C] ${
-              compareMode === 'side_by_side' && isComparing ? 'aspect-video w-full' : 'w-full h-full'
-            }`}
-          >
+          <div className="relative bg-[#06080C] w-full h-full">
             {videoUrl ? (
               <video
                 ref={videoRef}
@@ -243,7 +277,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             <div
               className={
                 compareMode === 'side_by_side'
-                  ? 'relative aspect-video w-full bg-[#06080C]'
+                  ? 'relative w-full h-full bg-[#06080C]'
                   : 'absolute inset-0 pointer-events-none'
               }
               style={
@@ -317,6 +351,40 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Vertical Video Height Resize Handle */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="動画表示エリアの高さを調節（ドラッグまたは上下キー、ダブルクリックでリセット）"
+        aria-valuemin={20}
+        aria-valuemax={74}
+        aria-valuenow={Math.round(videoHeightVh)}
+        tabIndex={0}
+        title="ドラッグで動画の高さを調節（ダブルクリックで標準サイズへ戻す）"
+        onPointerDown={handleHeightResizePointerDown}
+        onPointerMove={handleHeightResizePointerMove}
+        onPointerUp={handleHeightResizePointerUp}
+        onDoubleClick={onResetVideoHeight}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            onChangeVideoHeightVh(Math.max(20, videoHeightVh - 3));
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            onChangeVideoHeightVh(Math.min(74, videoHeightVh + 3));
+          }
+        }}
+        className={`h-2.5 w-full flex items-center justify-center border-y border-[#1E232E] cursor-row-resize select-none transition-colors group focus-visible:outline-none focus-visible:bg-blue-500/20 ${
+          isResizingHeight ? 'bg-blue-500/25' : 'bg-[#0D1016] hover:bg-blue-500/15'
+        }`}
+      >
+        <div
+          className={`w-10 h-1 rounded-full transition-colors ${
+            isResizingHeight ? 'bg-blue-400' : 'bg-[#2C3344] group-hover:bg-blue-400/80'
+          }`}
+        />
       </div>
 
       {/* F-06: Marker-Enabled Scrubbable Timeline Bar */}
@@ -643,6 +711,60 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               <Camera className="w-3.5 h-3.5" />
               <span>静止画</span>
             </button>
+
+            <div className="h-4 w-px bg-[#252A36]" />
+
+            {/* Video Size Presets & Theater Expand Toggle */}
+            <div className="flex items-center gap-1">
+              <div
+                role="group"
+                aria-label="動画表示サイズプリセット"
+                className="hidden sm:flex items-center bg-[#171B24] border border-[#252A36] rounded-md p-0.5"
+              >
+                {(
+                  [
+                    ['小', 28],
+                    ['標準', 44],
+                    ['大', 62],
+                  ] as const
+                ).map(([lbl, presetVh]) => {
+                  const isNear = Math.abs(videoHeightVh - presetVh) <= 4;
+                  return (
+                    <button
+                      key={lbl}
+                      type="button"
+                      onClick={() => onChangeVideoHeightVh(presetVh)}
+                      title={`動画エリアを「${lbl}」サイズに変更`}
+                      className={`px-1.5 py-0.5 text-[11px] rounded transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        isNear
+                          ? 'bg-[#283142] text-white font-medium'
+                          : 'text-[#8B94A6] hover:text-[#E6EAF2]'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={onToggleExpandVideo}
+                title={isExpanded ? '動画エリアを元のサイズに戻す' : '動画エリアを大きく表示する'}
+                className={`h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  isExpanded
+                    ? 'bg-blue-500/15 border-blue-500/45 text-blue-300'
+                    : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-white hover:border-[#3A4357]'
+                }`}
+              >
+                {isExpanded ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+                <span className="hidden md:inline">{isExpanded ? '戻す' : '拡大'}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

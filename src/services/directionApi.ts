@@ -6,7 +6,7 @@ export async function fetchServerEpisodes(): Promise<{
   repo_root: string;
   episodes: EpisodeSummary[];
 }> {
-  const res = await fetch('/api/episodes');
+  const res = await fetch('/api/episodes', { cache: 'no-store' });
   if (!res.ok) {
     throw new Error(`エピソード一覧の取得に失敗しました (${res.status})`);
   }
@@ -15,7 +15,8 @@ export async function fetchServerEpisodes(): Promise<{
 
 export async function fetchServerSheet(channel: string, episodeId: string): Promise<DirectionSheet> {
   const res = await fetch(
-    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/sheet`
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/sheet`,
+    { cache: 'no-store' }
   );
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -70,7 +71,8 @@ export async function fetchServerSubtitles(
   episodeId: string
 ): Promise<{ available: boolean; content: string }> {
   const res = await fetch(
-    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/subtitles`
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/subtitles`,
+    { cache: 'no-store' }
   );
   if (!res.ok) {
     return { available: false, content: '' };

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FileVideo, FolderOpen, Upload, X } from 'lucide-react';
 import type { DirectionSheet, EpisodeSummary } from '../types/direction';
 import { formatTimecode, normalizeUploadedSheet } from '../utils/directionUtils';
@@ -23,6 +23,18 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
   const [isDragging, setIsDragging] = useState(false);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setVideoFile(null);
+      setSheetFile(null);
+      setSrtFile(null);
+      setCompareFile(null);
+      setEpisodeName('');
+      setError(null);
+      setIsDragging(false);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -194,6 +206,7 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
                 className="hidden"
                 onChange={(e) => {
                   if (e.target.files) ingestFileList(e.target.files);
+                  e.currentTarget.value = '';
                 }}
               />
             </div>
@@ -213,6 +226,7 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (f) setVideoFile(f);
+                  e.currentTarget.value = '';
                 }}
               />
             </label>
@@ -229,6 +243,7 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (f) setSheetFile(f);
+                  e.currentTarget.value = '';
                 }}
               />
             </label>
@@ -245,6 +260,7 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (f) setSrtFile(f);
+                  e.currentTarget.value = '';
                 }}
               />
             </label>
@@ -261,6 +277,7 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (f) setCompareFile(f);
+                  e.currentTarget.value = '';
                 }}
               />
             </label>
