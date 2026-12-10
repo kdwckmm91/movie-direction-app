@@ -18,6 +18,43 @@ export interface FrameCapture {
   label: string;
 }
 
+export type AnnotationType = 'point' | 'arrow' | 'rect' | 'circle' | 'box';
+
+export type CoordBaseMode = '1080p' | 'native';
+
+export interface CoordPoint {
+  x: number;
+  y: number;
+}
+
+export interface CoordBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DirectionAnnotation {
+  id: string;
+  type: AnnotationType;
+  time_sec: number;
+  point?: CoordPoint;
+  from?: CoordPoint;
+  to?: CoordPoint;
+  box?: CoordBox;
+  // Rect & Circle geometry (center-based for rotation stability)
+  center?: CoordPoint;
+  width?: number;
+  height?: number;
+  angle_deg?: number;
+  radius?: number;
+  base_resolution: {
+    width: number;
+    height: number;
+  };
+  inserted_text?: string;
+}
+
 export interface DirectionRow {
   id: string;
   beat_id: string;
@@ -31,6 +68,7 @@ export interface DirectionRow {
   tags: string[];
   status: CueStatus;
   captures?: FrameCapture[];
+  annotations?: DirectionAnnotation[];
 }
 
 export interface DirectionSheet {

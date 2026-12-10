@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Camera,
   Check,
+  Crosshair,
   Download,
   FileSpreadsheet,
   Play,
@@ -290,6 +291,7 @@ export const CueSheetPane: React.FC<CueSheetPaneProps> = ({
             const statusMeta = STATUS_META[row.status];
             const hasComment = row.direction_comment.trim().length > 0;
             const captureCount = row.captures?.length ?? 0;
+            const annotationCount = row.annotations?.length ?? 0;
 
             return (
               <div
@@ -354,20 +356,34 @@ export const CueSheetPane: React.FC<CueSheetPaneProps> = ({
                   </p>
                 )}
 
-                {/* Row 4: Direction comment, tags & capture summary */}
-                {(hasComment || row.tags.length > 0 || captureCount > 0) && (
+                {/* Row 4: Direction comment, tags, annotations & capture summary */}
+                {(hasComment || row.tags.length > 0 || captureCount > 0 || annotationCount > 0) && (
                   <div className="mt-2 rounded bg-[#0D1017] border border-[#232937] px-2.5 py-1.5 space-y-1">
-                    {(row.tags.length > 0 || captureCount > 0) && (
+                    {(row.tags.length > 0 || captureCount > 0 || annotationCount > 0) && (
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <span className="text-blue-300/90 truncate">
                           {row.tags.join(' / ')}
                         </span>
-                        {captureCount > 0 && (
-                          <span className="inline-flex items-center gap-1 text-[#8B94A6] font-mono tabular-nums shrink-0">
-                            <Camera className="w-3 h-3" />
-                            <span>{captureCount}</span>
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2 shrink-0">
+                          {annotationCount > 0 && (
+                            <span
+                              title={`座標アノテーション ${annotationCount}件`}
+                              className="inline-flex items-center gap-1 text-sky-300 font-mono tabular-nums"
+                            >
+                              <Crosshair className="w-3 h-3" />
+                              <span>{annotationCount}</span>
+                            </span>
+                          )}
+                          {captureCount > 0 && (
+                            <span
+                              title={`添付フレーム静止画 ${captureCount}枚`}
+                              className="inline-flex items-center gap-1 text-[#8B94A6] font-mono tabular-nums"
+                            >
+                              <Camera className="w-3 h-3" />
+                              <span>{captureCount}</span>
+                            </span>
+                          )}
+                        </div>
                       </div>
                     )}
                     {hasComment && (

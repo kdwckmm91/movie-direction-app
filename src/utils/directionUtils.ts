@@ -1,4 +1,13 @@
-import type { CueStatus, DirectionRow, DirectionSheet, SrtEntry } from '../types/direction';
+import type {
+  AnnotationType,
+  CoordBaseMode,
+  CoordPoint,
+  CueStatus,
+  DirectionAnnotation,
+  DirectionRow,
+  DirectionSheet,
+  SrtEntry,
+} from '../types/direction';
 import { STATUS_META } from '../types/direction';
 
 export function formatTimecode(seconds: number, withTenths = false): string {
@@ -109,12 +118,195 @@ export function findOverlappingSrts(entries: SrtEntry[], startSec: number, endSe
   return entries.filter((e) => e.end_sec > startSec + 0.05 && e.start_sec < endSec - 0.05);
 }
 
+export interface RenderedVideoRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  offsetX: number;
+  offsetY: number;
+  nativeWidth: number;
+  nativeHeight: number;
+}
+
+export function roundCoord(val: number): number {
+  const r = Math.round(val * 10) / 10;
+  return r === 0 ? 0 : r;
+}
+
+export function normalizeAngleDeg(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  let norm = (((deg + 180) % 360) + 360) % 360 - 180;
+  if (norm === -180 && deg > 0) norm = 180;
+  return roundCoord(norm);
+}
+
+export function getRenderedVideoRect(videoEl: HTMLVideoElement): RenderedVideoRect | null {
+  const rect = videoEl.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+
+  const nativeWidth = videoEl.videoWidth > 0 ? videoEl.videoWidth : 1920;
+  const nativeHeight = videoEl.videoHeight > 0 ? videoEl.videoHeight : 1080;
+  const elemAspect = rect.width / rect.height;
+  const videoAspect = nativeWidth / nativeHeight;
+
+  let width = rect.width;
+  let height = rect.height;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  if (elemAspect > videoAspect) {
+    height = rect.height;
+    width = rect.height * videoAspect;
+    offsetX = (rect.width - width) / 2;
+  } else {
+    width = rect.width;
+    height = rect.width / videoAspect;
+    offsetY = (rect.height - height) / 2;
+  }
+
+  return {
+    left: rect.left + offsetX,
+    top: rect.top + offsetY,
+    width,
+    height,
+    offsetX,
+    offsetY,
+    nativeWidth,
+    nativeHeight,
+  };
+}
+
+export function resolveCoordBaseResolution(
+  nativeWidth: number,
+  nativeHeight: number,
+  mode: CoordBaseMode
+): { width: number; height: number } {
+  if (mode === '1080p') {
+    const aspect = nativeWidth / Math.max(1, nativeHeight);
+    if (Math.abs(aspect - 16 / 9) < 0.08) {
+      return { width: 1920, height: 1080 };
+    }
+  }
+  return {
+    width: nativeWidth > 0 ? nativeWidth : 1920,
+    height: nativeHeight > 0 ? nativeHeight : 1080,
+  };
+}
+
+export function clientToVideoCoords(
+  clientX: number,
+  clientY: number,
+  videoRect: RenderedVideoRect,
+  baseResolution: { width: number; height: number },
+  clamp: boolean
+): CoordPoint | null {
+  const relX = (clientX - videoRect.left) / videoRect.width;
+  const relY = (clientY - videoRect.top) / videoRect.height;
+
+  if (!clamp && (relX < 0 || relX > 1 || relY < 0 || relY > 1)) {
+    return null;
+  }
+
+  const clampedX = Math.min(1, Math.max(0, relX));
+  const clampedY = Math.min(1, Math.max(0, relY));
+
+  return {
+    x: roundCoord(clampedX * baseResolution.width),
+    y: roundCoord(clampedY * baseResolution.height),
+  };
+}
+
+export function formatAnnotationToken(ann: DirectionAnnotation): string {
+  if (ann.type === 'point' && ann.point) {
+    return `(x=${Math.round(ann.point.x)}, y=${Math.round(ann.point.y)})`;
+  }
+  if (ann.type === 'arrow' && ann.from && ann.to) {
+    return `[矢印: (${Math.round(ann.from.x)}, ${Math.round(ann.from.y)}) -> (${Math.round(
+      ann.to.x
+    )}, ${Math.round(ann.to.y)})]`;
+  }
+  if (ann.type === 'rect' && ann.center && typeof ann.width === 'number' && typeof ann.height === 'number') {
+    const angle = normalizeAngleDeg(ann.angle_deg ?? 0);
+    return `[長方形: 中心(${Math.round(ann.center.x)}, ${Math.round(ann.center.y)}), 幅${Math.round(
+      ann.width
+    )}×高${Math.round(ann.height)}, 角度${angle.toFixed(1)}°]`;
+  }
+  if (ann.type === 'circle' && ann.center && typeof ann.radius === 'number') {
+    return `[円: 中心(${Math.round(ann.center.x)}, ${Math.round(ann.center.y)}), 半径${Math.round(
+      ann.radius
+    )}]`;
+  }
+  if (ann.type === 'box' && ann.box) {
+    return `[範囲: x=${Math.round(ann.box.x)}, y=${Math.round(ann.box.y)}, w=${Math.round(
+      ann.box.width
+    )}, h=${Math.round(ann.box.height)}]`;
+  }
+  return '';
+}
+
+export function insertTokenAtCursor(
+  text: string,
+  token: string,
+  selectionStart: number | null,
+  selectionEnd: number | null
+): { nextText: string; nextCursorPos: number } {
+  if (!token) return { nextText: text, nextCursorPos: text.length };
+
+  if (
+    selectionStart !== null &&
+    selectionEnd !== null &&
+    selectionStart >= 0 &&
+    selectionEnd <= text.length
+  ) {
+    const before = text.slice(0, selectionStart);
+    const after = text.slice(selectionEnd);
+    const needLeadingSpace = before.length > 0 && !/[\s\n（(「\[]$/.test(before);
+    const needTrailingSpace = after.length > 0 && !/^[\s\n、。）)」\]]/.test(after);
+    const inserted = `${needLeadingSpace ? ' ' : ''}${token}${needTrailingSpace ? ' ' : ''}`;
+    const nextText = before + inserted + after;
+    const nextCursorPos = before.length + inserted.length;
+    return { nextText, nextCursorPos };
+  }
+
+  const trimmedEnd = text.replace(/[ \t]+$/, '');
+  const separator = trimmedEnd.length === 0 ? '' : trimmedEnd.endsWith('\n') ? '' : ' ';
+  const nextText = `${trimmedEnd}${separator}${token}`;
+  return { nextText, nextCursorPos: nextText.length };
+}
+
+export function replaceTokenInComment(
+  text: string,
+  oldToken: string | undefined,
+  newToken: string
+): string {
+  if (!oldToken || !newToken || oldToken === newToken) return text;
+  const idx = text.indexOf(oldToken);
+  if (idx === -1) return text;
+  return text.slice(0, idx) + newToken + text.slice(idx + oldToken.length);
+}
+
+export function removeTokenFromComment(text: string, token: string | undefined): string {
+  if (!token) return text;
+  const idx = text.indexOf(token);
+  if (idx === -1) return text;
+  const before = text.slice(0, idx);
+  const after = text.slice(idx + token.length);
+  if (before.endsWith(' ') && after.startsWith(' ')) {
+    return (before.slice(0, -1) + after).trim();
+  }
+  return (before + after).replace(/[ \t]{2,}/g, ' ').trim();
+}
+
 export function buildAiPromptMarkdown(sheet: DirectionSheet): {
   markdown: string;
   count: number;
 } {
   const actionable = sheet.rows.filter(
-    (row) => row.status === 'needs_fix' || row.direction_comment.trim().length > 0
+    (row) =>
+      row.status === 'needs_fix' ||
+      row.direction_comment.trim().length > 0 ||
+      (row.annotations && row.annotations.length > 0)
   );
 
   const headerLines = [
@@ -123,13 +315,13 @@ export function buildAiPromptMarkdown(sheet: DirectionSheet): {
     `- **エピソードID**: \`${sheet.episode_id}\``,
     `- **対象Cue件数**: ${actionable.length}件 / 全${sheet.rows.length}件`,
     ``,
-    `以下の該当 Beat / Cue について、修正指示に沿って \`script.json\` または Remotion 演出を更新してください。`,
+    `以下の該当 Beat / Cue について、修正指示および座標パラメータに沿って \`script.json\` または Remotion 演出を更新してください。`,
     ``,
   ];
 
   if (actionable.length === 0) {
     return {
-      markdown: [...headerLines, `> 現在「要修正」またはコメント記入済みの Cue はありません。`].join('\n'),
+      markdown: [...headerLines, `> 現在「要修正」またはコメント・座標記入済みの Cue はありません。`].join('\n'),
       count: 0,
     };
   }
@@ -144,6 +336,47 @@ export function buildAiPromptMarkdown(sheet: DirectionSheet): {
             .join(' / ')}`
         : null;
 
+    const annotationLines: string[] = [];
+    if (row.annotations && row.annotations.length > 0) {
+      const firstRes = row.annotations[0].base_resolution;
+      annotationLines.push(
+        `- **座標アノテーション**（基準解像度: \`${firstRes.width}x${firstRes.height}\`）:`
+      );
+      for (const ann of row.annotations) {
+        const resTag = `${ann.base_resolution.width}x${ann.base_resolution.height}`;
+        const ts = `${ann.time_sec.toFixed(2)}s`;
+        if (ann.type === 'point' && ann.point) {
+          annotationLines.push(
+            `  - \`${ann.id}\` [point @ ${ts}, ${resTag}]: \`{ "x": ${ann.point.x}, "y": ${ann.point.y} }\``
+          );
+        } else if (ann.type === 'arrow' && ann.from && ann.to) {
+          annotationLines.push(
+            `  - \`${ann.id}\` [arrow @ ${ts}, ${resTag}]: \`{ "from": { "x": ${ann.from.x}, "y": ${ann.from.y} }, "to": { "x": ${ann.to.x}, "y": ${ann.to.y} } }\``
+          );
+        } else if (
+          ann.type === 'rect' &&
+          ann.center &&
+          typeof ann.width === 'number' &&
+          typeof ann.height === 'number'
+        ) {
+          const angle = normalizeAngleDeg(ann.angle_deg ?? 0);
+          const left = roundCoord(ann.center.x - ann.width / 2);
+          const top = roundCoord(ann.center.y - ann.height / 2);
+          annotationLines.push(
+            `  - \`${ann.id}\` [rect @ ${ts}, ${resTag}]: \`{ "center": { "x": ${ann.center.x}, "y": ${ann.center.y} }, "width": ${ann.width}, "height": ${ann.height}, "angle_deg": ${angle.toFixed(1)} }\` (CSS/Remotion: \`left: ${left}px; top: ${top}px; width: ${ann.width}px; height: ${ann.height}px; transform: rotate(${angle.toFixed(1)}deg);\`)`
+          );
+        } else if (ann.type === 'circle' && ann.center && typeof ann.radius === 'number') {
+          annotationLines.push(
+            `  - \`${ann.id}\` [circle @ ${ts}, ${resTag}]: \`{ "center": { "x": ${ann.center.x}, "y": ${ann.center.y} }, "radius": ${ann.radius} }\` (SVG/Remotion: \`<circle cx="${ann.center.x}" cy="${ann.center.y}" r="${ann.radius}" />\`)`
+          );
+        } else if (ann.type === 'box' && ann.box) {
+          annotationLines.push(
+            `  - \`${ann.id}\` [box @ ${ts}, ${resTag}]: \`{ "x": ${ann.box.x}, "y": ${ann.box.y}, "width": ${ann.box.width}, "height": ${ann.box.height} }\``
+          );
+        }
+      }
+    }
+
     return [
       `## ${idx + 1}. \`${row.beat_id}\` (Cue #${row.cue_index}) — ${row.time_label}`,
       `- **ステータス**: ${statusLabel} / **カテゴリ**: ${tagsLine}`,
@@ -151,6 +384,7 @@ export function buildAiPromptMarkdown(sheet: DirectionSheet): {
       `- **ナレーション**: ${row.narration}`,
       `- **現状の演出**: ${row.current_direction || '（記載なし）'}`,
       `- **修正指示**: ${row.direction_comment.trim() || '（要修正フラグのみ・コメント未記入）'}`,
+      ...annotationLines,
       ...(captureLine ? [captureLine] : []),
     ].join('\n');
   });
@@ -237,6 +471,115 @@ export function normalizeUploadedSheet(raw: unknown, fallbackEpisodeId: string):
           }))
       : undefined;
 
+    const validAnnTypes = new Set<AnnotationType>(['point', 'arrow', 'box', 'rect', 'circle']);
+    const annotations: DirectionAnnotation[] | undefined = Array.isArray(r.annotations)
+      ? r.annotations
+          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+          .filter(
+            (a) =>
+              typeof a.id === 'string' &&
+              typeof a.type === 'string' &&
+              validAnnTypes.has(a.type as AnnotationType)
+          )
+          .slice(0, 32)
+          .map((a): DirectionAnnotation | null => {
+            const type = a.type as AnnotationType;
+            const resObj =
+              a.base_resolution && typeof a.base_resolution === 'object'
+                ? (a.base_resolution as Record<string, unknown>)
+                : {};
+            const base_resolution = {
+              width:
+                typeof resObj.width === 'number' && Number.isFinite(resObj.width) && resObj.width > 0
+                  ? Math.round(resObj.width)
+                  : 1920,
+              height:
+                typeof resObj.height === 'number' && Number.isFinite(resObj.height) && resObj.height > 0
+                  ? Math.round(resObj.height)
+                  : 1080,
+            };
+            const time_sec =
+              typeof a.time_sec === 'number' && Number.isFinite(a.time_sec) ? a.time_sec : startSec;
+
+            const readPt = (v: unknown): CoordPoint | null => {
+              if (!v || typeof v !== 'object') return null;
+              const p = v as Record<string, unknown>;
+              if (typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.y === 'number' && Number.isFinite(p.y)) {
+                return { x: roundCoord(p.x), y: roundCoord(p.y) };
+              }
+              return null;
+            };
+
+            const base: DirectionAnnotation = {
+              id: String(a.id),
+              type,
+              time_sec,
+              base_resolution,
+              ...(typeof a.inserted_text === 'string' ? { inserted_text: a.inserted_text } : {}),
+            };
+            if (type === 'point') {
+              const pt = readPt(a.point);
+              return pt ? { ...base, point: pt } : null;
+            }
+            if (type === 'arrow') {
+              const from = readPt(a.from);
+              const to = readPt(a.to);
+              return from && to ? { ...base, from, to } : null;
+            }
+            if (type === 'rect') {
+              const center = readPt(a.center);
+              if (
+                !center ||
+                typeof a.width !== 'number' ||
+                !Number.isFinite(a.width) ||
+                typeof a.height !== 'number' ||
+                !Number.isFinite(a.height)
+              ) {
+                return null;
+              }
+              return {
+                ...base,
+                center,
+                width: roundCoord(Math.max(1, a.width)),
+                height: roundCoord(Math.max(1, a.height)),
+                angle_deg: normalizeAngleDeg(typeof a.angle_deg === 'number' ? a.angle_deg : 0),
+              };
+            }
+            if (type === 'circle') {
+              const center = readPt(a.center);
+              if (!center || typeof a.radius !== 'number' || !Number.isFinite(a.radius)) {
+                return null;
+              }
+              return {
+                ...base,
+                center,
+                radius: roundCoord(Math.max(1, a.radius)),
+              };
+            }
+            if (a.box && typeof a.box === 'object') {
+              const b = a.box as Record<string, unknown>;
+              if (
+                typeof b.x === 'number' &&
+                typeof b.y === 'number' &&
+                typeof b.width === 'number' &&
+                typeof b.height === 'number'
+              ) {
+                return {
+                  ...base,
+                  box: {
+                    x: roundCoord(b.x),
+                    y: roundCoord(b.y),
+                    width: roundCoord(Math.max(0, b.width)),
+                    height: roundCoord(Math.max(0, b.height)),
+                  },
+                };
+              }
+            }
+            return null;
+          })
+          .filter((a): a is DirectionAnnotation => a !== null)
+      : undefined;
+
     return {
       id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `${beatId}__${cueIndex}`,
       beat_id: beatId,
@@ -250,6 +593,7 @@ export function normalizeUploadedSheet(raw: unknown, fallbackEpisodeId: string):
       tags: Array.isArray(r.tags) ? r.tags.filter((t): t is string => typeof t === 'string') : [],
       status,
       ...(captures && captures.length > 0 ? { captures } : {}),
+      ...(annotations && annotations.length > 0 ? { annotations } : {}),
     };
   });
 

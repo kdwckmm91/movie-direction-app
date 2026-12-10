@@ -1,26 +1,44 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   Camera,
   Captions,
+  Circle,
   Columns2,
+  Crosshair,
+  Eye,
+  EyeOff,
   Maximize2,
   Minimize2,
+  MousePointerClick,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
+  Square,
+  Undo2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import type {
+  AnnotationType,
   CompareLayoutMode,
+  CoordBaseMode,
+  DirectionAnnotation,
   DirectionRow,
   EpisodeSummary,
   SrtEntry,
 } from '../types/direction';
 import { PLAYBACK_RATES, STATUS_META } from '../types/direction';
-import { findSrtAtTime, formatTimecode } from '../utils/directionUtils';
+import {
+  clientToVideoCoords,
+  findSrtAtTime,
+  formatTimecode,
+  getRenderedVideoRect,
+  resolveCoordBaseResolution,
+} from '../utils/directionUtils';
+import { VideoAnnotationOverlay } from './VideoAnnotationOverlay';
 
 interface VideoStageProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -44,6 +62,22 @@ interface VideoStageProps {
   abShowingCompare: boolean;
   videoHeightVh: number;
   isExpanded: boolean;
+  pickModeEnabled: boolean;
+  pickTool: AnnotationType;
+  coordBaseMode: CoordBaseMode;
+  showAnnotations: boolean;
+  canUndoAnnotation: boolean;
+  selectedAnnotationId: string | null;
+  onSelectAnnotation: (annotationId: string | null) => void;
+  onTogglePickMode: () => void;
+  onChangePickTool: (tool: AnnotationType) => void;
+  onToggleCoordBaseMode: () => void;
+  onToggleShowAnnotations: () => void;
+  onEnsurePausedForPick: () => number;
+  onAddAnnotation: (ann: Omit<DirectionAnnotation, 'id' | 'inserted_text'>) => void;
+  onUpdateAnnotation: (updated: DirectionAnnotation) => void;
+  onDeleteAnnotation: (annotationId: string) => void;
+  onUndoAnnotation: () => void;
   onChangeVideoHeightVh: (nextVh: number) => void;
   onResetVideoHeight: () => void;
   onToggleExpandVideo: () => void;
@@ -86,6 +120,22 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   abShowingCompare,
   videoHeightVh,
   isExpanded,
+  pickModeEnabled,
+  pickTool,
+  coordBaseMode,
+  showAnnotations,
+  canUndoAnnotation,
+  selectedAnnotationId,
+  onSelectAnnotation,
+  onTogglePickMode,
+  onChangePickTool,
+  onToggleCoordBaseMode,
+  onToggleShowAnnotations,
+  onEnsurePausedForPick,
+  onAddAnnotation,
+  onUpdateAnnotation,
+  onDeleteAnnotation,
+  onUndoAnnotation,
   onChangeVideoHeightVh,
   onResetVideoHeight,
   onToggleExpandVideo,
@@ -118,6 +168,10 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const [isResizingHeight, setIsResizingHeight] = useState(false);
   const heightDragStartRef = useRef<{ startY: number; startVh: number } | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [nativeRes, setNativeRes] = useState<{ width: number; height: number }>({
+    width: 1920,
+    height: 1080,
+  });
 
   useEffect(() => {
     setVideoError(null);
@@ -235,9 +289,38 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 crossOrigin="anonymous"
                 playsInline
                 preload="metadata"
-                onClick={onTogglePlay}
+                onClick={(e) => {
+                  // Shift+Click: instant single-point coordinate pick without toggling playback
+                  if (e.shiftKey) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const vid = e.currentTarget;
+                    const vRect = getRenderedVideoRect(vid);
+                    if (!vRect) return;
+                    const baseRes = resolveCoordBaseResolution(
+                      vRect.nativeWidth,
+                      vRect.nativeHeight,
+                      coordBaseMode
+                    );
+                    const pt = clientToVideoCoords(e.clientX, e.clientY, vRect, baseRes, false);
+                    if (!pt) return;
+                    const ts = onEnsurePausedForPick();
+                    onAddAnnotation({
+                      type: 'point',
+                      time_sec: ts,
+                      point: pt,
+                      base_resolution: baseRes,
+                    });
+                    return;
+                  }
+                  if (pickModeEnabled) return;
+                  onTogglePlay();
+                }}
                 onLoadedMetadata={(e) => {
                   const vid = e.currentTarget;
+                  if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+                    setNativeRes({ width: vid.videoWidth, height: vid.videoHeight });
+                  }
                   if (Number.isFinite(vid.duration) && vid.duration > 0) {
                     onVideoLoadedMetadata(vid.duration);
                   }
@@ -249,7 +332,9 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 onError={() =>
                   setVideoError('動画ファイルを読み込めませんでした。ファイル形式（MP4/H.264）を確認してください。')
                 }
-                className={`w-full h-full object-contain cursor-pointer transition-opacity duration-150 ${
+                className={`w-full h-full object-contain transition-opacity duration-150 ${
+                  pickModeEnabled ? 'cursor-crosshair' : 'cursor-pointer'
+                } ${
                   compareMode === 'ab' && isComparing && abShowingCompare ? 'opacity-0' : 'opacity-100'
                 }`}
               />
@@ -260,6 +345,27 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                   上部からエピソードを選択するか、ローカルの final.mp4 を読み込んでください。
                 </p>
               </div>
+            )}
+
+            {/* SVG Coordinate Picker & Annotation Marker Overlay */}
+            {videoUrl && (
+              <VideoAnnotationOverlay
+                videoRef={videoRef}
+                videoUrl={videoUrl}
+                videoHeightVh={videoHeightVh}
+                pickModeEnabled={pickModeEnabled}
+                pickTool={pickTool}
+                coordBaseMode={coordBaseMode}
+                showAnnotations={showAnnotations}
+                annotations={activeRow?.annotations ?? []}
+                selectedAnnotationId={selectedAnnotationId}
+                onSelectAnnotation={onSelectAnnotation}
+                onEnsurePausedForPick={onEnsurePausedForPick}
+                onAddAnnotation={onAddAnnotation}
+                onUpdateAnnotation={onUpdateAnnotation}
+                onDeleteAnnotation={onDeleteAnnotation}
+                onNativeResolutionChange={setNativeRes}
+              />
             )}
 
             {/* Version label when comparing */}
@@ -608,6 +714,21 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
             <div className="h-4 w-px bg-[#252A36]" />
 
+            {/* Coordinate Pick Mode Toggle (P / Shift+Click) */}
+            <button
+              type="button"
+              onClick={onTogglePickMode}
+              title="座標取得モード ON/OFF (P) — 通常モードでも Shift+クリックで単点取得可能"
+              className={`h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                pickModeEnabled
+                  ? 'bg-sky-500/18 border-sky-400/55 text-sky-300'
+                  : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
+              }`}
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              <span>座標</span>
+            </button>
+
             {/* F-10: SRT Overlay Toggle */}
             <button
               type="button"
@@ -767,6 +888,99 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Contextual Pick Mode Sub-Bar (visible when Pick Mode is active or Cue has annotations) */}
+        {(pickModeEnabled || (activeRow?.annotations && activeRow.annotations.length > 0)) && (
+          <div className="mt-2 pt-2 border-t border-[#1D222D] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] text-sky-300 font-medium whitespace-nowrap">
+                座標・図形
+              </span>
+              <div
+                role="group"
+                aria-label="座標・図形ツール"
+                className="flex items-center bg-[#0B0D11] border border-[#242936] rounded-md p-0.5"
+              >
+                {(
+                  [
+                    ['point', '単点', MousePointerClick],
+                    ['arrow', '矢印', ArrowUpRight],
+                    ['rect', '長方形', Square],
+                    ['circle', '円', Circle],
+                  ] as const
+                ).map(([tool, lbl, Icon]) => {
+                  const active = pickModeEnabled && pickTool === tool;
+                  return (
+                    <button
+                      key={tool}
+                      type="button"
+                      onClick={() => {
+                        onChangePickTool(tool);
+                        if (!pickModeEnabled) onTogglePickMode();
+                      }}
+                      className={`px-2 py-0.5 text-[11px] rounded inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-sky-500/22 text-sky-200 font-medium'
+                          : 'text-[#8B94A6] hover:text-[#E6EAF2]'
+                      }`}
+                    >
+                      <Icon className="w-3 h-3" />
+                      <span>{lbl}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Resolution Base Indicator / Toggle */}
+              {(() => {
+                const activeBase = resolveCoordBaseResolution(
+                  nativeRes.width,
+                  nativeRes.height,
+                  coordBaseMode
+                );
+                const differsFrom1080 = nativeRes.width !== 1920 || nativeRes.height !== 1080;
+                return (
+                  <button
+                    type="button"
+                    onClick={onToggleCoordBaseMode}
+                    title={
+                      differsFrom1080
+                        ? `クリックで Remotion 1920×1080 正規化と動画実解像度 (${nativeRes.width}×${nativeRes.height}) を切替`
+                        : '現在の基準解像度: 1920×1080'
+                    }
+                    className="h-6 px-2 rounded bg-[#161A23] border border-[#252A36] hover:border-[#3A4357] text-[11px] font-mono tabular-nums text-[#CBD5E1] cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    基準: {activeBase.width}×{activeBase.height}
+                    {differsFrom1080 && coordBaseMode === '1080p' ? ' (正規化)' : ''}
+                  </button>
+                );
+              })()}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onToggleShowAnnotations}
+                title={showAnnotations ? 'プレビュー上のマーカーを一時非表示' : 'プレビュー上のマーカーを表示'}
+                className="h-6 px-2 rounded bg-[#161A23] border border-[#252A36] text-[11px] text-[#94A3B8] hover:text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {showAnnotations ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                <span>マーカー{showAnnotations ? '表示中' : '非表示'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onUndoAnnotation}
+                disabled={!canUndoAnnotation}
+                title="直前の座標挿入・マーカー変更を取り消す (Cmd/Ctrl+Z)"
+                className="h-6 px-2 rounded bg-[#161A23] border border-[#252A36] hover:border-[#3A4357] disabled:opacity-35 text-[11px] text-[#CBD5E1] hover:text-white inline-flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+              >
+                <Undo2 className="w-3 h-3" />
+                <span>取り消す</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );

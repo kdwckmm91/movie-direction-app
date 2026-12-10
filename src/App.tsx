@@ -24,7 +24,11 @@ import {
   saveServerSheet,
 } from './services/directionApi';
 import type {
+  AnnotationType,
   CompareLayoutMode,
+  CoordBaseMode,
+  CueStatus,
+  DirectionAnnotation,
   DirectionRow,
   DirectionSheet,
   EpisodeSummary,
@@ -39,9 +43,20 @@ import {
   downloadDataUrl,
   downloadTextFile,
   findActiveCueIndex,
+  formatAnnotationToken,
   formatTimecode,
+  insertTokenAtCursor,
   parseSrt,
+  removeTokenFromComment,
+  replaceTokenInComment,
 } from './utils/directionUtils';
+
+interface AnnotationUndoEntry {
+  rowId: string;
+  prevComment: string;
+  prevAnnotations: DirectionAnnotation[] | undefined;
+  prevStatus: CueStatus;
+}
 
 interface ToastState {
   id: number;
@@ -108,6 +123,21 @@ export default function App() {
   const [compareEpisode, setCompareEpisode] = useState<EpisodeSummary | null>(null);
   const [customCompareUrl, setCustomCompareUrl] = useState<string | null>(null);
   const [abShowingCompare, setAbShowingCompare] = useState(false);
+
+  // Coordinate Picker & Annotation State
+  const [pickModeEnabled, setPickModeEnabled] = useState(false);
+  const [pickTool, setPickTool] = useState<AnnotationType>('point');
+  const [coordBaseMode, setCoordBaseMode] = useState<CoordBaseMode>('1080p');
+  const [showAnnotations, setShowAnnotations] = useState(true);
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
+  const [annotationUndoStack, setAnnotationUndoStack] = useState<AnnotationUndoEntry[]>([]);
+  const annotationUndoStackRef = useRef<AnnotationUndoEntry[]>([]);
+  annotationUndoStackRef.current = annotationUndoStack;
+  const commentCursorRef = useRef<{ rowId: string; start: number | null; end: number | null }>({
+    rowId: '',
+    start: null,
+    end: null,
+  });
 
   // Filters & Export
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
@@ -300,6 +330,9 @@ export default function App() {
     setAbShowingCompare(false);
     setCustomCompareUrl(null);
     setSaveState('saved');
+    setSelectedAnnotationId(null);
+    setAnnotationUndoStack([]);
+    commentCursorRef.current = { rowId: '', start: null, end: null };
 
     const epCandidates = episodes.filter(
       (ep) => episodeKey(ep) !== episodeKey(selectedEpisode) && ep.has_video
@@ -688,6 +721,331 @@ export default function App() {
     [handleUpdateRow]
   );
 
+  // Coordinate Picker & Annotation Handlers
+  const handleTogglePickMode = useCallback(() => {
+    setPickModeEnabled((prev) => {
+      const next = !prev;
+      showToast(
+        next
+          ? '座標取得モード ON（プレビューをクリックして座標を取得）'
+          : '座標取得モード OFF（通常再生モードへ戻しました）',
+        'info'
+      );
+      return next;
+    });
+  }, [showToast]);
+
+  const handleEnsurePausedForPick = useCallback((): number => {
+    const vid = videoRef.current;
+    if (vid && !vid.paused) {
+      vid.pause();
+    }
+    if (compareVideoRef.current && !compareVideoRef.current.paused) {
+      compareVideoRef.current.pause();
+    }
+    const t = vid ? vid.currentTime : currentTime;
+    setCurrentTime(t);
+    const currentRows = latestSheetRef.current?.rows;
+    if (currentRows && currentRows.length > 0) {
+      const idx = findActiveCueIndex(currentRows, t);
+      if (idx >= 0) {
+        setActiveRowIndex((prev) => (prev === idx ? prev : idx));
+      }
+    }
+    return Math.round(t * 100) / 100;
+  }, [currentTime]);
+
+  const handleUndoAnnotation = useCallback(() => {
+    const stack = annotationUndoStackRef.current;
+    if (stack.length === 0) return;
+    const last = stack[stack.length - 1];
+    setAnnotationUndoStack((prev) => prev.slice(0, -1));
+    handleUpdateRow(last.rowId, {
+      direction_comment: last.prevComment,
+      annotations: last.prevAnnotations,
+      status: last.prevStatus,
+    });
+    showToast('直前の座標操作を取り消しました', 'info');
+  }, [handleUpdateRow, showToast]);
+
+  const undoAnnotationActionRef = useRef(handleUndoAnnotation);
+  undoAnnotationActionRef.current = handleUndoAnnotation;
+
+  const handleAddAnnotation = useCallback(
+    (annInput: Omit<DirectionAnnotation, 'id' | 'inserted_text'>) => {
+      const currentRows = latestSheetRef.current?.rows;
+      if (!currentRows || currentRows.length === 0) {
+        showToast('アノテーションを追加できる Cue がありません', 'warning');
+        return;
+      }
+
+      // Match the exact cue at the picked timestamp if the active row doesn't span it
+      let targetIdx = activeRowIndex >= 0 && activeRowIndex < currentRows.length ? activeRowIndex : 0;
+      const currentTarget = currentRows[targetIdx];
+      const insideCurrent =
+        currentTarget &&
+        annInput.time_sec >= currentTarget.start_sec - 0.05 &&
+        annInput.time_sec <= currentTarget.end_sec + 0.05;
+      if (!insideCurrent) {
+        const matchedIdx = findActiveCueIndex(currentRows, annInput.time_sec);
+        if (matchedIdx >= 0) {
+          targetIdx = matchedIdx;
+          setActiveRowIndex(matchedIdx);
+        }
+      }
+
+      const targetRow = currentRows[targetIdx];
+      if (!targetRow) return;
+
+      const existing = targetRow.annotations ?? [];
+      const idPrefix =
+        annInput.type === 'rect'
+          ? 'ann_rect_'
+          : annInput.type === 'circle'
+            ? 'ann_circle_'
+            : 'ann_';
+      const idPattern = new RegExp(`^${idPrefix}(\\d+)$`);
+      let maxNum = 0;
+      for (const item of existing) {
+        const match = idPattern.exec(item.id);
+        if (match) {
+          maxNum = Math.max(maxNum, Number.parseInt(match[1], 10));
+        }
+      }
+      const nextId = `${idPrefix}${String(maxNum + 1).padStart(2, '0')}`;
+      const draftAnn: DirectionAnnotation = { ...annInput, id: nextId };
+      const token = formatAnnotationToken(draftAnn);
+      const finalAnn: DirectionAnnotation = { ...draftAnn, inserted_text: token };
+
+      setAnnotationUndoStack((prev) => [
+        ...prev.slice(-29),
+        {
+          rowId: targetRow.id,
+          prevComment: targetRow.direction_comment,
+          prevAnnotations: targetRow.annotations ? [...targetRow.annotations] : undefined,
+          prevStatus: targetRow.status,
+        },
+      ]);
+
+      const cursorInfo = commentCursorRef.current;
+      const useStart = cursorInfo.rowId === targetRow.id ? cursorInfo.start : null;
+      const useEnd = cursorInfo.rowId === targetRow.id ? cursorInfo.end : null;
+      const { nextText: nextComment, nextCursorPos: nextCursor } = insertTokenAtCursor(
+        targetRow.direction_comment,
+        token,
+        useStart,
+        useEnd
+      );
+      commentCursorRef.current = {
+        rowId: targetRow.id,
+        start: nextCursor,
+        end: nextCursor,
+      };
+
+      const patch: Partial<DirectionRow> = {
+        direction_comment: nextComment,
+        annotations: [...existing, finalAnn],
+      };
+      if (targetRow.status === 'unreviewed') {
+        patch.status = 'needs_fix';
+      }
+      handleUpdateRow(targetRow.id, patch);
+      setSelectedAnnotationId(nextId);
+
+      if (document.activeElement === commentInputRef.current && commentInputRef.current) {
+        requestAnimationFrame(() => {
+          commentInputRef.current?.setSelectionRange(nextCursor, nextCursor);
+        });
+      }
+
+      showToast(`座標・図形を挿入しました: ${token}`, 'success', {
+        label: '取り消す',
+        onClick: () => undoAnnotationActionRef.current(),
+      });
+    },
+    [activeRowIndex, handleUpdateRow, showToast]
+  );
+
+  const handleUpdateAnnotation = useCallback(
+    (updated: DirectionAnnotation) => {
+      const currentRows = latestSheetRef.current?.rows;
+      if (!currentRows) return;
+      const targetRow = currentRows.find((r) =>
+        (r.annotations ?? []).some((a) => a.id === updated.id)
+      );
+      if (!targetRow || !targetRow.annotations) return;
+      const oldAnn = targetRow.annotations.find((a) => a.id === updated.id);
+      if (!oldAnn) return;
+
+      const newToken = formatAnnotationToken(updated);
+      const nextComment = replaceTokenInComment(
+        targetRow.direction_comment,
+        oldAnn.inserted_text,
+        newToken
+      );
+
+      const prevAnnotations = [...targetRow.annotations];
+      setAnnotationUndoStack((prev) => [
+        ...prev.slice(-29),
+        {
+          rowId: targetRow.id,
+          prevComment: targetRow.direction_comment,
+          prevAnnotations,
+          prevStatus: targetRow.status,
+        },
+      ]);
+
+      const nextAnnotations = targetRow.annotations.map((a) =>
+        a.id === updated.id ? { ...updated, inserted_text: newToken } : a
+      );
+
+      handleUpdateRow(targetRow.id, {
+        direction_comment: nextComment,
+        annotations: nextAnnotations,
+      });
+    },
+    [handleUpdateRow]
+  );
+
+  const handleDeleteAnnotation = useCallback(
+    (annotationId: string) => {
+      const currentRows = latestSheetRef.current?.rows;
+      if (!currentRows) return;
+      const targetRow = currentRows.find((r) =>
+        (r.annotations ?? []).some((a) => a.id === annotationId)
+      );
+      if (!targetRow || !targetRow.annotations) return;
+      const targetAnn = targetRow.annotations.find((a) => a.id === annotationId);
+      if (!targetAnn) return;
+
+      const prevAnnotations = [...targetRow.annotations];
+      setAnnotationUndoStack((prev) => [
+        ...prev.slice(-29),
+        {
+          rowId: targetRow.id,
+          prevComment: targetRow.direction_comment,
+          prevAnnotations,
+          prevStatus: targetRow.status,
+        },
+      ]);
+
+      const nextComment = removeTokenFromComment(
+        targetRow.direction_comment,
+        targetAnn.inserted_text
+      );
+      const remaining = targetRow.annotations.filter((a) => a.id !== annotationId);
+
+      handleUpdateRow(targetRow.id, {
+        direction_comment: nextComment,
+        annotations: remaining.length > 0 ? remaining : undefined,
+      });
+      setSelectedAnnotationId((cur) => (cur === annotationId ? null : cur));
+
+      showToast('座標・図形アノテーションを削除しました', 'info', {
+        label: '元に戻す',
+        onClick: () => undoAnnotationActionRef.current(),
+      });
+    },
+    [handleUpdateRow, showToast]
+  );
+
+  const handleSyncAnnotationToComment = useCallback(
+    (ann: DirectionAnnotation) => {
+      const currentRows = latestSheetRef.current?.rows;
+      if (!currentRows) return;
+      const targetRow = currentRows.find((r) =>
+        (r.annotations ?? []).some((a) => a.id === ann.id)
+      );
+      if (!targetRow || !targetRow.annotations) return;
+
+      const freshToken = formatAnnotationToken(ann);
+      if (!freshToken) return;
+
+      const hasOldToken = Boolean(
+        ann.inserted_text && targetRow.direction_comment.includes(ann.inserted_text)
+      );
+      const alreadyFresh = targetRow.direction_comment.includes(freshToken);
+
+      if (alreadyFresh && (!hasOldToken || ann.inserted_text === freshToken)) {
+        const syncedAnnotations = targetRow.annotations.map((a) =>
+          a.id === ann.id ? { ...a, inserted_text: freshToken } : a
+        );
+        handleUpdateRow(targetRow.id, { annotations: syncedAnnotations });
+        showToast('コメント欄の数値はすでに最新状態です', 'info');
+        return;
+      }
+
+      const prevAnnotations = [...targetRow.annotations];
+      setAnnotationUndoStack((prev) => [
+        ...prev.slice(-29),
+        {
+          rowId: targetRow.id,
+          prevComment: targetRow.direction_comment,
+          prevAnnotations,
+          prevStatus: targetRow.status,
+        },
+      ]);
+
+      let nextComment = targetRow.direction_comment;
+      if (hasOldToken) {
+        nextComment = replaceTokenInComment(
+          targetRow.direction_comment,
+          ann.inserted_text,
+          freshToken
+        );
+      } else {
+        const cursorInfo = commentCursorRef.current;
+        const useStart = cursorInfo.rowId === targetRow.id ? cursorInfo.start : null;
+        const useEnd = cursorInfo.rowId === targetRow.id ? cursorInfo.end : null;
+        const { nextText, nextCursorPos } = insertTokenAtCursor(
+          targetRow.direction_comment,
+          freshToken,
+          useStart,
+          useEnd
+        );
+        nextComment = nextText;
+        commentCursorRef.current = {
+          rowId: targetRow.id,
+          start: nextCursorPos,
+          end: nextCursorPos,
+        };
+      }
+
+      const nextAnnotations = targetRow.annotations.map((a) =>
+        a.id === ann.id ? { ...a, inserted_text: freshToken } : a
+      );
+
+      const patch: Partial<DirectionRow> = {
+        direction_comment: nextComment,
+        annotations: nextAnnotations,
+      };
+      if (targetRow.status === 'unreviewed') {
+        patch.status = 'needs_fix';
+      }
+      handleUpdateRow(targetRow.id, patch);
+      showToast(
+        hasOldToken
+          ? `コメント内の数値を再同期しました: ${freshToken}`
+          : `コメント欄へ挿入しました: ${freshToken}`,
+        'success'
+      );
+    },
+    [handleUpdateRow, showToast]
+  );
+
+  const handleCopyAnnotationToken = useCallback(
+    async (ann: DirectionAnnotation) => {
+      const token = formatAnnotationToken(ann);
+      try {
+        await navigator.clipboard.writeText(token);
+        showToast(`座標・図形テキストをコピーしました: ${token}`, 'success');
+      } catch {
+        showToast('クリップボードへのコピーが制限されています', 'warning');
+      }
+    },
+    [showToast]
+  );
+
   // F-08: 1-Click AI Revision Prompt Copy
   const handleCopyAiPrompt = useCallback(async () => {
     if (!sheet) return;
@@ -837,12 +1195,27 @@ export default function App() {
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+        if (annotationUndoStackRef.current.length > 0) {
+          e.preventDefault();
+          handleUndoAnnotation();
+        }
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+
       if (e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
       } else if (e.key === 'c' || e.key === 'C') {
         e.preventDefault();
         handlePauseAndFocusComment();
+      } else if (e.key === 'p' || e.key === 'P') {
+        e.preventDefault();
+        handleTogglePickMode();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         handleSkip(e.shiftKey ? -5 : -1);
@@ -873,6 +1246,8 @@ export default function App() {
     previewCapture,
     handleTogglePlay,
     handlePauseAndFocusComment,
+    handleTogglePickMode,
+    handleUndoAnnotation,
     handleSkip,
     handleJumpStep,
     handleMarkOkAndNext,
@@ -882,7 +1257,12 @@ export default function App() {
   const activeRow = activeRowIndex >= 0 && activeRowIndex < rows.length ? rows[activeRowIndex] : null;
   const actionableCount = useMemo(
     () =>
-      rows.filter((r) => r.status === 'needs_fix' || r.direction_comment.trim().length > 0).length,
+      rows.filter(
+        (r) =>
+          r.status === 'needs_fix' ||
+          r.direction_comment.trim().length > 0 ||
+          (r.annotations && r.annotations.length > 0)
+      ).length,
     [rows]
   );
 
@@ -1026,6 +1406,24 @@ export default function App() {
               abShowingCompare={abShowingCompare}
               videoHeightVh={videoHeightVh}
               isExpanded={isVideoExpanded}
+              pickModeEnabled={pickModeEnabled}
+              pickTool={pickTool}
+              coordBaseMode={coordBaseMode}
+              showAnnotations={showAnnotations}
+              canUndoAnnotation={annotationUndoStack.length > 0}
+              selectedAnnotationId={selectedAnnotationId}
+              onSelectAnnotation={setSelectedAnnotationId}
+              onTogglePickMode={handleTogglePickMode}
+              onChangePickTool={setPickTool}
+              onToggleCoordBaseMode={() =>
+                setCoordBaseMode((m) => (m === '1080p' ? 'native' : '1080p'))
+              }
+              onToggleShowAnnotations={() => setShowAnnotations((s) => !s)}
+              onEnsurePausedForPick={handleEnsurePausedForPick}
+              onAddAnnotation={handleAddAnnotation}
+              onUpdateAnnotation={handleUpdateAnnotation}
+              onDeleteAnnotation={handleDeleteAnnotation}
+              onUndoAnnotation={handleUndoAnnotation}
               onChangeVideoHeightVh={handleChangeVideoHeightVh}
               onResetVideoHeight={handleResetVideoHeight}
               onToggleExpandVideo={handleToggleExpandVideo}
@@ -1086,6 +1484,18 @@ export default function App() {
                 onDownloadCapture={(cap) => downloadDataUrl(cap.label || 'frame.png', cap.data_url)}
                 onPreviewCapture={setPreviewCapture}
                 onCommitComment={handleCommitComment}
+                onCommentCursorChange={(start, end) => {
+                  if (activeRow) {
+                    commentCursorRef.current = { rowId: activeRow.id, start, end };
+                  }
+                }}
+                selectedAnnotationId={selectedAnnotationId}
+                onSelectAnnotation={setSelectedAnnotationId}
+                onUpdateAnnotation={handleUpdateAnnotation}
+                onSyncAnnotationToComment={handleSyncAnnotationToComment}
+                onSeekToAnnotationTime={handleSeek}
+                onCopyAnnotationToken={handleCopyAnnotationToken}
+                onDeleteAnnotation={handleDeleteAnnotation}
               />
             )}
           </div>

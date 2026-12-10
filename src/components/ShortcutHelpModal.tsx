@@ -9,12 +9,16 @@ interface ShortcutHelpModalProps {
 const SHORTCUTS: Array<[string, string]> = [
   ['Space', '再生 / 一時停止（停止時に現在 Cue を選択）'],
   ['C', '再生を一時停止し、現在 Cue のコメント欄へフォーカス'],
+  ['P', '座標・図形取得モード（Pick Mode）ON / OFF 切替'],
+  ['Shift + クリック', 'プレビュー上の単点座標を即時取得してコメント欄へ挿入'],
+  ['Shift + ドラッグ（長方形）', '長方形の正方形固定 / 回転ハンドルの 15° 刻みスナップ'],
+  ['Cmd / Ctrl + Z', '直前の座標・図形操作を取り消す'],
   ['← / →', '1秒戻す / 1秒進める'],
   ['Shift + ← / →', '5秒戻す / 5秒進める'],
   ['↑ / ↓', '前の Cue / 次の Cue へジャンプ'],
   ['O', '現在の Cue を OK にして次の Cue へ進む'],
   ['Cmd / Ctrl + Enter', 'コメントを確定・保存してフォーカス解除（Shift併用で再生再開）'],
-  ['Esc', 'コメント入力欄のフォーカス解除 / モーダルを閉じる'],
+  ['Esc', 'コメント入力欄のフォーカス解除 / 作成中の図形解除 / モーダルを閉じる'],
 ];
 
 export const ShortcutHelpModal: React.FC<ShortcutHelpModalProps> = ({ isOpen, onClose }) => {

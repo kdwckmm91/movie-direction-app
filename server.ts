@@ -18,6 +18,40 @@ const CHANNELS_ROOT = path.resolve(REPO_ROOT, 'channels');
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const ALLOWED_STATUSES = new Set(['unreviewed', 'ok', 'needs_fix', 'resolved']);
 
+const ALLOWED_ANNOTATION_TYPES = new Set(['point', 'arrow', 'box', 'rect', 'circle']);
+
+interface CoordPointRecord {
+  x: number;
+  y: number;
+}
+
+interface CoordBoxRecord {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface DirectionAnnotationRecord {
+  id: string;
+  type: 'point' | 'arrow' | 'box' | 'rect' | 'circle';
+  time_sec: number;
+  point?: CoordPointRecord;
+  from?: CoordPointRecord;
+  to?: CoordPointRecord;
+  box?: CoordBoxRecord;
+  center?: CoordPointRecord;
+  width?: number;
+  height?: number;
+  angle_deg?: number;
+  radius?: number;
+  base_resolution: {
+    width: number;
+    height: number;
+  };
+  inserted_text?: string;
+}
+
 interface FrameCaptureRecord {
   id: string;
   timestamp_sec: number;
@@ -38,6 +72,7 @@ interface DirectionRowRecord {
   tags: string[];
   status: 'unreviewed' | 'ok' | 'needs_fix' | 'resolved';
   captures?: FrameCaptureRecord[];
+  annotations?: DirectionAnnotationRecord[];
 }
 
 interface DirectionSheetRecord {
@@ -156,6 +191,134 @@ function sanitizeSheetPayload(
           }))
       : [];
 
+    const annotations: DirectionAnnotationRecord[] = Array.isArray(r.annotations)
+      ? r.annotations
+          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+          .filter(
+            (a) => typeof a.id === 'string' && typeof a.type === 'string' && ALLOWED_ANNOTATION_TYPES.has(a.type)
+          )
+          .slice(0, 32)
+          .map((a): DirectionAnnotationRecord | null => {
+            const type = a.type as DirectionAnnotationRecord['type'];
+            const baseRaw =
+              a.base_resolution && typeof a.base_resolution === 'object'
+                ? (a.base_resolution as Record<string, unknown>)
+                : {};
+            const baseW =
+              typeof baseRaw.width === 'number' && Number.isFinite(baseRaw.width) && baseRaw.width > 0
+                ? baseRaw.width
+                : 1920;
+            const baseH =
+              typeof baseRaw.height === 'number' && Number.isFinite(baseRaw.height) && baseRaw.height > 0
+                ? baseRaw.height
+                : 1080;
+
+            const readPoint = (val: unknown): CoordPointRecord | null => {
+              if (!val || typeof val !== 'object') return null;
+              const p = val as Record<string, unknown>;
+              if (
+                typeof p.x === 'number' &&
+                Number.isFinite(p.x) &&
+                typeof p.y === 'number' &&
+                Number.isFinite(p.y)
+              ) {
+                return { x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 };
+              }
+              return null;
+            };
+
+            const baseRecord: DirectionAnnotationRecord = {
+              id: String(a.id).slice(0, 64),
+              type,
+              time_sec:
+                typeof a.time_sec === 'number' && Number.isFinite(a.time_sec)
+                  ? Math.round(a.time_sec * 100) / 100
+                  : 0,
+              base_resolution: { width: Math.round(baseW), height: Math.round(baseH) },
+              ...(typeof a.inserted_text === 'string'
+                ? { inserted_text: a.inserted_text.slice(0, 160) }
+                : {}),
+            };
+
+            if (type === 'point') {
+              const pt = readPoint(a.point);
+              if (!pt) return null;
+              return { ...baseRecord, point: pt };
+            }
+            if (type === 'arrow') {
+              const from = readPoint(a.from);
+              const to = readPoint(a.to);
+              if (!from || !to) return null;
+              return { ...baseRecord, from, to };
+            }
+            if (type === 'rect') {
+              const center = readPoint(a.center);
+              const rawW = a.width;
+              const rawH = a.height;
+              const rawAngle = typeof a.angle_deg === 'number' && Number.isFinite(a.angle_deg) ? a.angle_deg : 0;
+              if (
+                !center ||
+                typeof rawW !== 'number' ||
+                !Number.isFinite(rawW) ||
+                typeof rawH !== 'number' ||
+                !Number.isFinite(rawH)
+              ) {
+                return null;
+              }
+              const maxSpanW = Math.round(baseW) * 2;
+              const maxSpanH = Math.round(baseH) * 2;
+              let normAngle = ((rawAngle + 180) % 360 + 360) % 360 - 180;
+              if (normAngle === -180 && rawAngle > 0) normAngle = 180;
+              const roundedAngle = Math.round(normAngle * 10) / 10;
+              return {
+                ...baseRecord,
+                center,
+                width: Math.round(Math.min(maxSpanW, Math.max(1, rawW)) * 10) / 10,
+                height: Math.round(Math.min(maxSpanH, Math.max(1, rawH)) * 10) / 10,
+                angle_deg: roundedAngle === 0 ? 0 : roundedAngle,
+              };
+            }
+            if (type === 'circle') {
+              const center = readPoint(a.center);
+              const rawR = a.radius;
+              if (!center || typeof rawR !== 'number' || !Number.isFinite(rawR)) {
+                return null;
+              }
+              const maxR = Math.max(Math.round(baseW), Math.round(baseH));
+              return {
+                ...baseRecord,
+                center,
+                radius: Math.round(Math.min(maxR, Math.max(1, rawR)) * 10) / 10,
+              };
+            }
+            if (a.box && typeof a.box === 'object') {
+              const b = a.box as Record<string, unknown>;
+              if (
+                typeof b.x === 'number' &&
+                Number.isFinite(b.x) &&
+                typeof b.y === 'number' &&
+                Number.isFinite(b.y) &&
+                typeof b.width === 'number' &&
+                Number.isFinite(b.width) &&
+                typeof b.height === 'number' &&
+                Number.isFinite(b.height)
+              ) {
+                return {
+                  ...baseRecord,
+                  box: {
+                    x: Math.round(b.x * 10) / 10,
+                    y: Math.round(b.y * 10) / 10,
+                    width: Math.round(Math.max(0, b.width) * 10) / 10,
+                    height: Math.round(Math.max(0, b.height) * 10) / 10,
+                  },
+                };
+              }
+            }
+            return null;
+          })
+          .filter((a): a is DirectionAnnotationRecord => a !== null)
+      : [];
+
     sanitizedRows.push({
       id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `${beatId}__${cueIndex}`,
       beat_id: beatId,
@@ -169,6 +332,7 @@ function sanitizeSheetPayload(
       tags,
       status,
       ...(captures.length > 0 ? { captures } : {}),
+      ...(annotations.length > 0 ? { annotations } : {}),
     });
   }
 
