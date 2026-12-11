@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AnnotationType,
+  CompareLayoutMode,
   CoordBaseMode,
   CoordPoint,
   DirectionAnnotation,
+  VideoOrientation,
 } from '../types/direction';
 import {
   clientToVideoCoords,
@@ -18,6 +20,8 @@ interface VideoAnnotationOverlayProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   videoUrl: string;
   videoHeightVh: number;
+  orientation: VideoOrientation;
+  compareMode: CompareLayoutMode;
   pickModeEnabled: boolean;
   pickTool: AnnotationType;
   coordBaseMode: CoordBaseMode;
@@ -139,6 +143,8 @@ export const VideoAnnotationOverlay: React.FC<VideoAnnotationOverlayProps> = ({
   videoRef,
   videoUrl,
   videoHeightVh,
+  orientation,
+  compareMode,
   pickModeEnabled,
   pickTool,
   coordBaseMode,
@@ -186,6 +192,7 @@ export const VideoAnnotationOverlay: React.FC<VideoAnnotationOverlayProps> = ({
     if (!vid) return;
 
     measureVideo();
+    const rafId = requestAnimationFrame(() => measureVideo());
     const ro = new ResizeObserver(() => measureVideo());
     ro.observe(vid);
     if (vid.parentElement) ro.observe(vid.parentElement);
@@ -195,12 +202,13 @@ export const VideoAnnotationOverlay: React.FC<VideoAnnotationOverlayProps> = ({
     window.addEventListener('resize', measureVideo);
 
     return () => {
+      cancelAnimationFrame(rafId);
       ro.disconnect();
       vid.removeEventListener('loadedmetadata', measureVideo);
       vid.removeEventListener('resize', measureVideo);
       window.removeEventListener('resize', measureVideo);
     };
-  }, [videoRef, videoUrl, videoHeightVh, measureVideo]);
+  }, [videoRef, videoUrl, videoHeightVh, orientation, compareMode, measureVideo]);
 
   // Reset in-progress draft when disabling pick mode or switching tool
   useEffect(() => {
@@ -239,7 +247,8 @@ export const VideoAnnotationOverlay: React.FC<VideoAnnotationOverlayProps> = ({
   const baseRes = resolveCoordBaseResolution(
     renderedRect.nativeWidth,
     renderedRect.nativeHeight,
-    coordBaseMode
+    coordBaseMode,
+    orientation
   );
 
   // Convert 1 CSS pixel into SVG viewBox units for consistent visual stroke/handle sizing
@@ -1495,9 +1504,9 @@ export const VideoAnnotationOverlay: React.FC<VideoAnnotationOverlayProps> = ({
         <div
           style={{
             left: `${
-              hoverClientOffset.x > renderedRect.width - 215
-                ? Math.max(8, hoverClientOffset.x - 205)
-                : hoverClientOffset.x + 14
+              hoverClientOffset.x > renderedRect.width - 205
+                ? Math.max(6, hoverClientOffset.x - 196)
+                : Math.min(Math.max(6, renderedRect.width - 180), hoverClientOffset.x + 14)
             }px`,
             top: `${
               hoverClientOffset.y < 52 ? hoverClientOffset.y + 16 : hoverClientOffset.y - 46

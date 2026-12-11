@@ -7,6 +7,7 @@ import type {
   DirectionRow,
   DirectionSheet,
   SrtEntry,
+  VideoOrientation,
 } from '../types/direction';
 import { STATUS_META } from '../types/direction';
 
@@ -177,21 +178,54 @@ export function getRenderedVideoRect(videoEl: HTMLVideoElement): RenderedVideoRe
   };
 }
 
+export function detectVideoOrientation(width: number, height: number): VideoOrientation {
+  if (width > 0 && height > 0 && width / height < 0.85) {
+    return 'portrait';
+  }
+  return 'landscape';
+}
+
+export function getStandard1080pResolution(orientation: VideoOrientation): {
+  width: number;
+  height: number;
+} {
+  return orientation === 'portrait'
+    ? { width: 1080, height: 1920 }
+    : { width: 1920, height: 1080 };
+}
+
 export function resolveCoordBaseResolution(
   nativeWidth: number,
   nativeHeight: number,
-  mode: CoordBaseMode
+  mode: CoordBaseMode,
+  fallbackOrientation: VideoOrientation = 'landscape'
 ): { width: number; height: number } {
+  const hasNative = nativeWidth > 0 && nativeHeight > 0;
+  const orientation = hasNative
+    ? detectVideoOrientation(nativeWidth, nativeHeight)
+    : fallbackOrientation;
+
   if (mode === '1080p') {
-    const aspect = nativeWidth / Math.max(1, nativeHeight);
-    if (Math.abs(aspect - 16 / 9) < 0.08) {
+    if (!hasNative) {
+      return getStandard1080pResolution(orientation);
+    }
+    const aspect = nativeWidth / nativeHeight;
+    if (orientation === 'portrait') {
+      if (Math.abs(aspect - 9 / 16) < 0.08) {
+        return { width: 1080, height: 1920 };
+      }
+    } else if (Math.abs(aspect - 16 / 9) < 0.08) {
       return { width: 1920, height: 1080 };
     }
   }
-  return {
-    width: nativeWidth > 0 ? nativeWidth : 1920,
-    height: nativeHeight > 0 ? nativeHeight : 1080,
-  };
+
+  if (hasNative) {
+    return {
+      width: Math.round(nativeWidth),
+      height: Math.round(nativeHeight),
+    };
+  }
+  return getStandard1080pResolution(orientation);
 }
 
 export function clientToVideoCoords(
@@ -437,8 +471,35 @@ export function normalizeUploadedSheet(raw: unknown, fallbackEpisodeId: string):
     throw new Error('direction_sheet.json に rows 配列が見つかりません。');
   }
 
+  const rawRows: unknown[] = obj.rows;
+  // Infer fallback base_resolution once from any valid annotation in the uploaded sheet
+  let inferredBaseRes: { width: number; height: number } = { width: 1920, height: 1080 };
+  outer: for (const candidateRow of rawRows) {
+    if (!candidateRow || typeof candidateRow !== 'object') continue;
+    const anns = (candidateRow as Record<string, unknown>).annotations;
+    if (!Array.isArray(anns)) continue;
+    for (const a of anns) {
+      if (!a || typeof a !== 'object') continue;
+      const br = (a as Record<string, unknown>).base_resolution;
+      if (br && typeof br === 'object') {
+        const brObj = br as Record<string, unknown>;
+        if (
+          typeof brObj.width === 'number' &&
+          Number.isFinite(brObj.width) &&
+          brObj.width > 0 &&
+          typeof brObj.height === 'number' &&
+          Number.isFinite(brObj.height) &&
+          brObj.height > 0
+        ) {
+          inferredBaseRes = { width: Math.round(brObj.width), height: Math.round(brObj.height) };
+          break outer;
+        }
+      }
+    }
+  }
+
   const validStatuses = new Set<CueStatus>(['unreviewed', 'ok', 'needs_fix', 'resolved']);
-  const rows: DirectionRow[] = obj.rows.map((item, idx) => {
+  const rows: DirectionRow[] = rawRows.map((item, idx) => {
     const r = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
     const beatId = typeof r.beat_id === 'string' && r.beat_id.trim() ? r.beat_id.trim() : `beat_${idx + 1}`;
     const cueIndex = typeof r.cue_index === 'number' && Number.isFinite(r.cue_index) ? r.cue_index : 0;
@@ -492,11 +553,11 @@ export function normalizeUploadedSheet(raw: unknown, fallbackEpisodeId: string):
               width:
                 typeof resObj.width === 'number' && Number.isFinite(resObj.width) && resObj.width > 0
                   ? Math.round(resObj.width)
-                  : 1920,
+                  : inferredBaseRes.width,
               height:
                 typeof resObj.height === 'number' && Number.isFinite(resObj.height) && resObj.height > 0
                   ? Math.round(resObj.height)
-                  : 1080,
+                  : inferredBaseRes.height,
             };
             const time_sec =
               typeof a.time_sec === 'number' && Number.isFinite(a.time_sec) ? a.time_sec : startSec;

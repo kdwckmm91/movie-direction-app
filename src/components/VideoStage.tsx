@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Camera,
@@ -8,14 +8,17 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  LayoutTemplate,
   Maximize2,
   Minimize2,
+  Monitor,
   MousePointerClick,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
+  Smartphone,
   Square,
   Undo2,
   Volume2,
@@ -28,15 +31,20 @@ import type {
   DirectionAnnotation,
   DirectionRow,
   EpisodeSummary,
+  OrientationOverride,
   SrtEntry,
+  VideoOrientation,
 } from '../types/direction';
 import { PLAYBACK_RATES, STATUS_META } from '../types/direction';
 import {
   clientToVideoCoords,
+  detectVideoOrientation,
   findSrtAtTime,
   formatTimecode,
   getRenderedVideoRect,
+  getStandard1080pResolution,
   resolveCoordBaseResolution,
+  type RenderedVideoRect,
 } from '../utils/directionUtils';
 import { VideoAnnotationOverlay } from './VideoAnnotationOverlay';
 
@@ -60,7 +68,12 @@ interface VideoStageProps {
   compareVideoUrl: string | null;
   compareCandidates: EpisodeSummary[];
   abShowingCompare: boolean;
+  orientation: VideoOrientation;
+  orientationOverride: OrientationOverride;
+  showShortsGuide: boolean;
   videoHeightVh: number;
+  minVideoHeightVh: number;
+  maxVideoHeightVh: number;
   isExpanded: boolean;
   pickModeEnabled: boolean;
   pickTool: AnnotationType;
@@ -69,6 +82,8 @@ interface VideoStageProps {
   canUndoAnnotation: boolean;
   selectedAnnotationId: string | null;
   onSelectAnnotation: (annotationId: string | null) => void;
+  onToggleOrientation: () => void;
+  onToggleShortsGuide: () => void;
   onTogglePickMode: () => void;
   onChangePickTool: (tool: AnnotationType) => void;
   onToggleCoordBaseMode: () => void;
@@ -92,7 +107,7 @@ interface VideoStageProps {
   onSelectCompareEpisode: (ep: EpisodeSummary | null) => void;
   onToggleAbView: () => void;
   onCaptureFrame: () => void;
-  onVideoLoadedMetadata: (durationSec: number) => void;
+  onVideoLoadedMetadata: (durationSec: number, videoWidth: number, videoHeight: number) => void;
   onVideoTimeUpdate: (timeSec: number) => void;
   onVideoPlayStateChange: (playing: boolean) => void;
   onJumpToRow: (index: number) => void;
@@ -118,7 +133,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   compareVideoUrl,
   compareCandidates,
   abShowingCompare,
+  orientation,
+  orientationOverride,
+  showShortsGuide,
   videoHeightVh,
+  minVideoHeightVh,
+  maxVideoHeightVh,
   isExpanded,
   pickModeEnabled,
   pickTool,
@@ -127,6 +147,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   canUndoAnnotation,
   selectedAnnotationId,
   onSelectAnnotation,
+  onToggleOrientation,
+  onToggleShortsGuide,
   onTogglePickMode,
   onChangePickTool,
   onToggleCoordBaseMode,
@@ -172,10 +194,47 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     width: 1920,
     height: 1080,
   });
+  const [primaryVideoRect, setPrimaryVideoRect] = useState<RenderedVideoRect | null>(null);
+  const [splitContainerWidth, setSplitContainerWidth] = useState<number>(0);
+
+  const measurePrimaryVideo = useCallback(() => {
+    const vid = videoRef.current;
+    if (vid) {
+      const rect = getRenderedVideoRect(vid);
+      setPrimaryVideoRect(rect);
+    } else {
+      setPrimaryVideoRect(null);
+    }
+    if (splitContainerRef.current) {
+      setSplitContainerWidth(splitContainerRef.current.getBoundingClientRect().width);
+    }
+  }, [videoRef]);
 
   useEffect(() => {
     setVideoError(null);
   }, [videoUrl]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    measurePrimaryVideo();
+    const rafId = requestAnimationFrame(() => measurePrimaryVideo());
+    const ro = new ResizeObserver(() => measurePrimaryVideo());
+    if (vid) ro.observe(vid);
+    if (vid?.parentElement) ro.observe(vid.parentElement);
+    if (splitContainerRef.current) ro.observe(splitContainerRef.current);
+
+    vid?.addEventListener('loadedmetadata', measurePrimaryVideo);
+    vid?.addEventListener('resize', measurePrimaryVideo);
+    window.addEventListener('resize', measurePrimaryVideo);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+      vid?.removeEventListener('loadedmetadata', measurePrimaryVideo);
+      vid?.removeEventListener('resize', measurePrimaryVideo);
+      window.removeEventListener('resize', measurePrimaryVideo);
+    };
+  }, [videoRef, videoUrl, videoHeightVh, orientation, compareMode, measurePrimaryVideo]);
 
   // Keep compare video strictly synchronized in time, rate, and play/pause state
   useEffect(() => {
@@ -237,6 +296,16 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
   const handleSplitPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDraggingSplit || !splitContainerRef.current) return;
+    const vid = videoRef.current;
+    const freshVideoRect = vid ? getRenderedVideoRect(vid) : primaryVideoRect;
+    if (freshVideoRect && freshVideoRect.width > 20) {
+      const pct = Math.min(
+        95,
+        Math.max(5, ((e.clientX - freshVideoRect.left) / freshVideoRect.width) * 100)
+      );
+      setSplitPercent(pct);
+      return;
+    }
     const rect = splitContainerRef.current.getBoundingClientRect();
     const pct = Math.min(95, Math.max(5, ((e.clientX - rect.left) / rect.width) * 100));
     setSplitPercent(pct);
@@ -253,7 +322,10 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     if (!isResizingHeight || !heightDragStartRef.current) return;
     const deltaY = e.clientY - heightDragStartRef.current.startY;
     const vhDelta = (deltaY / Math.max(window.innerHeight, 480)) * 100;
-    const nextVh = Math.min(74, Math.max(20, heightDragStartRef.current.startVh + vhDelta));
+    const nextVh = Math.min(
+      maxVideoHeightVh,
+      Math.max(minVideoHeightVh, heightDragStartRef.current.startVh + vhDelta)
+    );
     onChangeVideoHeightVh(Math.round(nextVh * 2) / 2);
   };
 
@@ -266,11 +338,38 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   };
 
   const isComparing = compareMode !== 'off' && Boolean(compareVideoUrl);
+  const isPortrait = orientation === 'portrait';
+
+  // Compute exact pixel split boundary aligned to actual rendered video width (excluding black pillarbox bars)
+  const splitDividerLeftPx =
+    primaryVideoRect && primaryVideoRect.width > 20
+      ? primaryVideoRect.offsetX + (primaryVideoRect.width * splitPercent) / 100
+      : null;
+  const splitClipRightPx =
+    splitDividerLeftPx !== null && splitContainerWidth > 0
+      ? Math.max(0, splitContainerWidth - splitDividerLeftPx)
+      : null;
+
+  const heightPresets: ReadonlyArray<readonly [string, number]> = isPortrait
+    ? [
+        ['小', 60],
+        ['標準', 76],
+        ['大', 84],
+      ]
+    : [
+        ['小', 28],
+        ['標準', 44],
+        ['大', 62],
+      ];
 
   return (
-    <section className="flex flex-col shrink-0 border-b border-[#252A36] bg-[#0B0D11]">
-      {/* Adjustable 16:9 Studio Viewport */}
-      <div className="relative w-full bg-[#06080C]">
+    <section
+      className={`flex flex-col border-b border-[#252A36] bg-[#0B0D11] ${
+        isPortrait ? 'flex-1 min-h-0 overflow-y-auto' : 'shrink-0'
+      }`}
+    >
+      {/* Adjustable Studio Viewport (16:9 Landscape / 9:16 Portrait) */}
+      <div className="relative w-full bg-[#06080C] shrink-0">
         <div
           ref={splitContainerRef}
           onPointerMove={handleSplitPointerMove}
@@ -300,7 +399,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                     const baseRes = resolveCoordBaseResolution(
                       vRect.nativeWidth,
                       vRect.nativeHeight,
-                      coordBaseMode
+                      coordBaseMode,
+                      orientation
                     );
                     const pt = clientToVideoCoords(e.clientX, e.clientY, vRect, baseRes, false);
                     if (!pt) return;
@@ -321,9 +421,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                   if (vid.videoWidth > 0 && vid.videoHeight > 0) {
                     setNativeRes({ width: vid.videoWidth, height: vid.videoHeight });
                   }
-                  if (Number.isFinite(vid.duration) && vid.duration > 0) {
-                    onVideoLoadedMetadata(vid.duration);
-                  }
+                  measurePrimaryVideo();
+                  onVideoLoadedMetadata(
+                    Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0,
+                    vid.videoWidth,
+                    vid.videoHeight
+                  );
                 }}
                 onTimeUpdate={(e) => onVideoTimeUpdate(e.currentTarget.currentTime)}
                 onPlay={() => onVideoPlayStateChange(true)}
@@ -347,12 +450,66 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               </div>
             )}
 
+            {/* FR-04: YouTube Shorts Safe Area Guide (Portrait mode only, pointer-events-none) */}
+            {videoUrl && isPortrait && showShortsGuide && primaryVideoRect && primaryVideoRect.width > 20 && (
+              <div
+                aria-hidden="true"
+                style={{
+                  left: `${primaryVideoRect.offsetX}px`,
+                  top: `${primaryVideoRect.offsetY}px`,
+                  width: `${primaryVideoRect.width}px`,
+                  height: `${primaryVideoRect.height}px`,
+                }}
+                className="pointer-events-none absolute z-10 overflow-hidden"
+              >
+                {/* Top 10%: Status bar & search/menu UI danger zone */}
+                <div className="absolute top-0 inset-x-0 h-[10%] bg-rose-500/18 border-b border-dashed border-rose-400/70 flex items-center justify-between px-2">
+                  <span className="text-[9px] font-mono text-rose-200/95 bg-black/55 px-1 rounded">
+                    上部UI 10%
+                  </span>
+                </div>
+
+                {/* Right 15% (middle to bottom): Like / Comment / Share / Remix rail */}
+                <div className="absolute right-0 top-[40%] bottom-[20%] w-[15%] bg-amber-500/16 border-l border-t border-dashed border-amber-400/70 flex flex-col items-center justify-evenly py-1.5">
+                  {[0, 1, 2, 3].map((dot) => (
+                    <div
+                      key={dot}
+                      className="w-5 h-5 rounded-full border border-amber-300/55 bg-black/30"
+                    />
+                  ))}
+                  <span className="text-[8px] font-mono text-amber-200/95 bg-black/55 px-0.5 rounded">
+                    15%
+                  </span>
+                </div>
+
+                {/* Bottom 20%: Channel / Title / Audio / Seekbar danger zone */}
+                <div className="absolute bottom-0 inset-x-0 h-[20%] bg-rose-500/20 border-t border-dashed border-rose-400/75 flex flex-col justify-between p-2">
+                  <span className="self-start text-[9px] font-mono text-rose-200/95 bg-black/55 px-1 rounded">
+                    下部タイトル・シーク帯 20%
+                  </span>
+                  <div className="space-y-1 opacity-55 pr-[18%]">
+                    <div className="h-1.5 w-2/5 rounded bg-white/45" />
+                    <div className="h-1.5 w-3/4 rounded bg-white/30" />
+                  </div>
+                </div>
+
+                {/* Subtle unobstructed Safe Zone inner frame */}
+                <div className="absolute top-[10%] bottom-[20%] left-[3%] right-[15%] border border-dashed border-emerald-400/40">
+                  <span className="absolute top-1 left-1 text-[8px] font-mono text-emerald-300/90 bg-black/50 px-1 rounded">
+                    SAFE
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* SVG Coordinate Picker & Annotation Marker Overlay */}
             {videoUrl && (
               <VideoAnnotationOverlay
                 videoRef={videoRef}
                 videoUrl={videoUrl}
                 videoHeightVh={videoHeightVh}
+                orientation={orientation}
+                compareMode={compareMode}
                 pickModeEnabled={pickModeEnabled}
                 pickTool={pickTool}
                 coordBaseMode={coordBaseMode}
@@ -376,6 +533,39 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                   : `現行: ${episodeLabel}`}
               </div>
             )}
+
+            {/* FR-05: SRT Overlay constrained strictly to rendered video width */}
+            {showSrtOverlay && activeSrt && (
+              <div
+                style={
+                  primaryVideoRect && primaryVideoRect.width > 20
+                    ? {
+                        left: `${primaryVideoRect.offsetX}px`,
+                        top: `${primaryVideoRect.offsetY}px`,
+                        width: `${primaryVideoRect.width}px`,
+                        height: `${primaryVideoRect.height}px`,
+                      }
+                    : undefined
+                }
+                className={`pointer-events-none absolute z-10 flex items-end justify-center px-2.5 pb-3 ${
+                  primaryVideoRect && primaryVideoRect.width > 20 ? '' : 'inset-0'
+                }`}
+              >
+                <div className="max-w-[92%] rounded-md bg-black/82 border border-blue-400/40 px-3 py-1.5 text-center shadow-lg">
+                  <div className="text-[10px] font-mono text-blue-300 mb-0.5 tabular-nums">
+                    SRT #{activeSrt.index} · {formatTimecode(activeSrt.start_sec, true)} –{' '}
+                    {formatTimecode(activeSrt.end_sec, true)}
+                  </div>
+                  <p
+                    className={`leading-snug text-white whitespace-pre-line font-medium break-words ${
+                      isPortrait ? 'text-xs' : 'text-sm'
+                    }`}
+                  >
+                    {activeSrt.text}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Compare Video Layer (AB / Split / Side-by-Side) */}
@@ -388,7 +578,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               }
               style={
                 compareMode === 'split'
-                  ? { clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }
+                  ? {
+                      clipPath:
+                        splitClipRightPx !== null
+                          ? `inset(0 ${splitClipRightPx}px 0 0)`
+                          : `inset(0 ${100 - splitPercent}% 0 0)`,
+                    }
                   : compareMode === 'ab'
                     ? { opacity: abShowingCompare ? 1 : 0 }
                     : undefined
@@ -411,7 +606,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             </div>
           )}
 
-          {/* Split wipe interactive divider */}
+          {/* Split wipe interactive divider (bounded to actual video width) */}
           {compareMode === 'split' && isComparing && (
             <div
               role="slider"
@@ -424,26 +619,13 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 e.stopPropagation();
                 setIsDraggingSplit(true);
               }}
-              style={{ left: `${splitPercent}%` }}
+              style={{
+                left: splitDividerLeftPx !== null ? `${splitDividerLeftPx}px` : `${splitPercent}%`,
+              }}
               className="absolute top-0 bottom-0 w-0.5 bg-blue-400 cursor-ew-resize z-20"
             >
               <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-6 h-10 rounded bg-[#13161C]/95 border border-blue-400/80 flex items-center justify-center shadow">
                 <SlidersHorizontal className="w-3.5 h-3.5 text-blue-300" />
-              </div>
-            </div>
-          )}
-
-          {/* F-10: SRT Overlay with measured dark scrim */}
-          {showSrtOverlay && activeSrt && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center px-6 z-10">
-              <div className="max-w-[85%] rounded-md bg-black/82 border border-blue-400/40 px-4 py-2 text-center shadow-lg">
-                <div className="text-[10px] font-mono text-blue-300 mb-0.5 tabular-nums">
-                  SRT #{activeSrt.index} · {formatTimecode(activeSrt.start_sec, true)} –{' '}
-                  {formatTimecode(activeSrt.end_sec, true)}
-                </div>
-                <p className="text-sm leading-snug text-white whitespace-pre-line font-medium">
-                  {activeSrt.text}
-                </p>
               </div>
             </div>
           )}
@@ -464,8 +646,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
         role="separator"
         aria-orientation="horizontal"
         aria-label="動画表示エリアの高さを調節（ドラッグまたは上下キー、ダブルクリックでリセット）"
-        aria-valuemin={20}
-        aria-valuemax={74}
+        aria-valuemin={minVideoHeightVh}
+        aria-valuemax={maxVideoHeightVh}
         aria-valuenow={Math.round(videoHeightVh)}
         tabIndex={0}
         title="ドラッグで動画の高さを調節（ダブルクリックで標準サイズへ戻す）"
@@ -476,10 +658,10 @@ export const VideoStage: React.FC<VideoStageProps> = ({
         onKeyDown={(e) => {
           if (e.key === 'ArrowUp') {
             e.preventDefault();
-            onChangeVideoHeightVh(Math.max(20, videoHeightVh - 3));
+            onChangeVideoHeightVh(Math.max(minVideoHeightVh, videoHeightVh - 3));
           } else if (e.key === 'ArrowDown') {
             e.preventDefault();
-            onChangeVideoHeightVh(Math.min(74, videoHeightVh + 3));
+            onChangeVideoHeightVh(Math.min(maxVideoHeightVh, videoHeightVh + 3));
           }
         }}
         className={`h-2.5 w-full flex items-center justify-center border-y border-[#1E232E] cursor-row-resize select-none transition-colors group focus-visible:outline-none focus-visible:bg-blue-500/20 ${
@@ -666,8 +848,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             )}
           </div>
 
-          {/* Right: Speed, Volume, Phase 2 Review Tools */}
-          <div className="flex items-center gap-2">
+            {/* Right: Speed, Volume, Phase 2 & Portrait Review Tools */}
+          <div className="flex flex-wrap items-center gap-1.5">
             {/* Playback Speed */}
             <div className="flex items-center bg-[#171B24] border border-[#252A36] rounded-md p-0.5">
               {PLAYBACK_RATES.map((rate) => (
@@ -687,7 +869,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             </div>
 
             {/* Volume */}
-            <div className="hidden sm:flex items-center gap-1.5">
+            <div className="hidden sm:flex items-center gap-1">
               <button
                 type="button"
                 onClick={onToggleMute}
@@ -708,18 +890,56 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 aria-label="音量"
                 value={isMuted ? 0 : volume}
                 onChange={(e) => onChangeVolume(Number(e.target.value))}
-                className="w-14 accent-blue-500 cursor-pointer"
+                className="w-12 accent-blue-500 cursor-pointer"
               />
             </div>
 
             <div className="h-4 w-px bg-[#252A36]" />
+
+            {/* FR-01: Manual Layout Orientation Override Toggle */}
+            <button
+              type="button"
+              onClick={onToggleOrientation}
+              title={`表示レイアウト切替（現在: ${isPortrait ? '縦型 9:16' : '横型 16:9'}${
+                orientationOverride === 'auto' ? '・自動判定' : '・手動固定'
+              }）`}
+              className={`h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                orientationOverride !== 'auto'
+                  ? 'bg-violet-500/15 border-violet-400/45 text-violet-200'
+                  : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
+              }`}
+            >
+              {isPortrait ? (
+                <Smartphone className="w-3.5 h-3.5" />
+              ) : (
+                <Monitor className="w-3.5 h-3.5" />
+              )}
+              <span>{isPortrait ? '縦型' : '横型'}</span>
+            </button>
+
+            {/* FR-04: YouTube Shorts Safe Area Guide (Portrait mode only) */}
+            {isPortrait && (
+              <button
+                type="button"
+                onClick={onToggleShortsGuide}
+                title="YouTube Shorts セーフエリアガイド表示 ON/OFF (G)"
+                className={`h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  showShortsGuide
+                    ? 'bg-rose-500/18 border-rose-400/55 text-rose-200'
+                    : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
+                }`}
+              >
+                <LayoutTemplate className="w-3.5 h-3.5" />
+                <span>Shortsガイド</span>
+              </button>
+            )}
 
             {/* Coordinate Pick Mode Toggle (P / Shift+Click) */}
             <button
               type="button"
               onClick={onTogglePickMode}
               title="座標取得モード ON/OFF (P) — 通常モードでも Shift+クリックで単点取得可能"
-              className={`h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 pickModeEnabled
                   ? 'bg-sky-500/18 border-sky-400/55 text-sky-300'
                   : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
@@ -734,7 +954,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               type="button"
               onClick={onToggleSrtOverlay}
               title="subtitles.srt 字幕オーバーレイと照合表示"
-              className={`h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 showSrtOverlay
                   ? 'bg-blue-500/15 border-blue-500/45 text-blue-300'
                   : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
@@ -744,7 +964,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               <span>SRT</span>
             </button>
 
-            {/* F-11: Compare Mode */}
+            {/* F-11 + FR-05: Compare Mode (defaults to side_by_side in portrait) */}
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -753,14 +973,14 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                     if (!compareEpisode && compareCandidates.length > 0) {
                       onSelectCompareEpisode(compareCandidates[0]);
                     }
-                    onChangeCompareMode('ab');
+                    onChangeCompareMode(isPortrait ? 'side_by_side' : 'ab');
                   } else {
                     onChangeCompareMode('off');
                   }
                 }}
                 disabled={compareCandidates.length === 0 && !compareVideoUrl}
-                title="別バージョン（v1 vs v2）同期比較"
-                className={`h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                title="別バージョン同期比較（縦型時は並列比較がデフォルト）"
+                className={`h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                   compareMode !== 'off'
                     ? 'bg-amber-500/15 border-amber-500/45 text-amber-300'
                     : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
@@ -827,7 +1047,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               type="button"
               onClick={onCaptureFrame}
               title="現在のフレームをPNG静止画としてクリップボードコピー＆現在Cueへ添付"
-              className="h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 bg-[#171B24] border border-[#252A36] text-[#CBD5E1] hover:text-white hover:border-[#3A4357] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 bg-[#171B24] border border-[#252A36] text-[#CBD5E1] hover:text-white hover:border-[#3A4357] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Camera className="w-3.5 h-3.5" />
               <span>静止画</span>
@@ -842,20 +1062,14 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 aria-label="動画表示サイズプリセット"
                 className="hidden sm:flex items-center bg-[#171B24] border border-[#252A36] rounded-md p-0.5"
               >
-                {(
-                  [
-                    ['小', 28],
-                    ['標準', 44],
-                    ['大', 62],
-                  ] as const
-                ).map(([lbl, presetVh]) => {
+                {heightPresets.map(([lbl, presetVh]) => {
                   const isNear = Math.abs(videoHeightVh - presetVh) <= 4;
                   return (
                     <button
                       key={lbl}
                       type="button"
                       onClick={() => onChangeVideoHeightVh(presetVh)}
-                      title={`動画エリアを「${lbl}」サイズに変更`}
+                      title={`動画エリアを「${lbl}」サイズ（${presetVh}vh）に変更`}
                       className={`px-1.5 py-0.5 text-[11px] rounded transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                         isNear
                           ? 'bg-[#283142] text-white font-medium'
@@ -931,22 +1145,26 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 })}
               </div>
 
-              {/* Resolution Base Indicator / Toggle */}
+              {/* FR-02: Orientation-Aware 1080p vs Native Resolution Toggle */}
               {(() => {
+                const nativeOrientation = detectVideoOrientation(nativeRes.width, nativeRes.height);
+                const standard1080 = getStandard1080pResolution(nativeOrientation);
                 const activeBase = resolveCoordBaseResolution(
                   nativeRes.width,
                   nativeRes.height,
-                  coordBaseMode
+                  coordBaseMode,
+                  orientation
                 );
-                const differsFrom1080 = nativeRes.width !== 1920 || nativeRes.height !== 1080;
+                const differsFrom1080 =
+                  nativeRes.width !== standard1080.width || nativeRes.height !== standard1080.height;
                 return (
                   <button
                     type="button"
                     onClick={onToggleCoordBaseMode}
                     title={
                       differsFrom1080
-                        ? `クリックで Remotion 1920×1080 正規化と動画実解像度 (${nativeRes.width}×${nativeRes.height}) を切替`
-                        : '現在の基準解像度: 1920×1080'
+                        ? `クリックで Remotion 標準 ${standard1080.width}×${standard1080.height} 正規化と動画実解像度 (${nativeRes.width}×${nativeRes.height}) を切替`
+                        : `現在の基準解像度: ${standard1080.width}×${standard1080.height}`
                     }
                     className="h-6 px-2 rounded bg-[#161A23] border border-[#252A36] hover:border-[#3A4357] text-[11px] font-mono tabular-nums text-[#CBD5E1] cursor-pointer whitespace-nowrap shrink-0"
                   >

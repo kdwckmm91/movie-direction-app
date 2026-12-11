@@ -22,6 +22,10 @@ export type AnnotationType = 'point' | 'arrow' | 'rect' | 'circle' | 'box';
 
 export type CoordBaseMode = '1080p' | 'native';
 
+export type VideoOrientation = 'landscape' | 'portrait';
+
+export type OrientationOverride = 'auto' | VideoOrientation;
+
 export interface CoordPoint {
   x: number;
   y: number;

@@ -34,12 +34,15 @@ import type {
   EpisodeSummary,
   FilterMode,
   FrameCapture,
+  OrientationOverride,
   SaveState,
   SrtEntry,
+  VideoOrientation,
 } from './types/direction';
 import {
   buildAiPromptMarkdown,
   buildDirectionCsv,
+  detectVideoOrientation,
   downloadDataUrl,
   downloadTextFile,
   findActiveCueIndex,
@@ -70,27 +73,106 @@ function episodeKey(ep: Pick<EpisodeSummary, 'source' | 'channel' | 'episode_id'
   return `${ep.source}::${ep.channel}::${ep.episode_id}`;
 }
 
-const LAYOUT_PREFS_KEY = 'cutcue_layout_prefs_v1';
-const DEFAULT_LEFT_PANE_PCT = 58;
-const DEFAULT_VIDEO_HEIGHT_VH = 44;
+const LAYOUT_PREFS_KEY = 'cutcue_layout_prefs_v2';
+const LEGACY_LAYOUT_PREFS_KEY = 'cutcue_layout_prefs_v1';
 
-function loadLayoutPrefs(): { leftPanePct: number; videoHeightVh: number } {
+interface ModeLayoutPrefs {
+  leftPanePct: number;
+  videoHeightVh: number;
+}
+
+type DualLayoutPrefs = Record<VideoOrientation, ModeLayoutPrefs>;
+
+interface LayoutBounds {
+  defaultLeftPanePct: number;
+  minLeftPanePct: number;
+  maxLeftPanePct: number;
+  defaultVideoHeightVh: number;
+  minVideoHeightVh: number;
+  maxVideoHeightVh: number;
+  expandedLeftPanePct: number;
+  expandedVideoHeightVh: number;
+}
+
+const LAYOUT_BOUNDS: Record<VideoOrientation, LayoutBounds> = {
+  landscape: {
+    defaultLeftPanePct: 58,
+    minLeftPanePct: 36,
+    maxLeftPanePct: 78,
+    defaultVideoHeightVh: 44,
+    minVideoHeightVh: 20,
+    maxVideoHeightVh: 74,
+    expandedLeftPanePct: 74,
+    expandedVideoHeightVh: 68,
+  },
+  portrait: {
+    defaultLeftPanePct: 33,
+    minLeftPanePct: 24,
+    maxLeftPanePct: 48,
+    defaultVideoHeightVh: 76,
+    minVideoHeightVh: 42,
+    maxVideoHeightVh: 86,
+    expandedLeftPanePct: 44,
+    expandedVideoHeightVh: 86,
+  },
+};
+
+function clampModeLayout(
+  mode: VideoOrientation,
+  raw?: Partial<ModeLayoutPrefs> | null
+): ModeLayoutPrefs {
+  const b = LAYOUT_BOUNDS[mode];
+  const leftPanePct =
+    typeof raw?.leftPanePct === 'number' && Number.isFinite(raw.leftPanePct)
+      ? Math.min(b.maxLeftPanePct, Math.max(b.minLeftPanePct, raw.leftPanePct))
+      : b.defaultLeftPanePct;
+  const videoHeightVh =
+    typeof raw?.videoHeightVh === 'number' && Number.isFinite(raw.videoHeightVh)
+      ? Math.min(b.maxVideoHeightVh, Math.max(b.minVideoHeightVh, raw.videoHeightVh))
+      : b.defaultVideoHeightVh;
+  return { leftPanePct, videoHeightVh };
+}
+
+function loadDualLayoutPrefs(): DualLayoutPrefs {
+  const defaults: DualLayoutPrefs = {
+    landscape: clampModeLayout('landscape'),
+    portrait: clampModeLayout('portrait'),
+  };
   try {
-    const raw = localStorage.getItem(LAYOUT_PREFS_KEY);
-    if (!raw) return { leftPanePct: DEFAULT_LEFT_PANE_PCT, videoHeightVh: DEFAULT_VIDEO_HEIGHT_VH };
-    const parsed = JSON.parse(raw) as Partial<{ leftPanePct: number; videoHeightVh: number }>;
-    const leftPanePct =
-      typeof parsed.leftPanePct === 'number' && Number.isFinite(parsed.leftPanePct)
-        ? Math.min(78, Math.max(36, parsed.leftPanePct))
-        : DEFAULT_LEFT_PANE_PCT;
-    const videoHeightVh =
-      typeof parsed.videoHeightVh === 'number' && Number.isFinite(parsed.videoHeightVh)
-        ? Math.min(74, Math.max(20, parsed.videoHeightVh))
-        : DEFAULT_VIDEO_HEIGHT_VH;
-    return { leftPanePct, videoHeightVh };
+    const rawV2 = localStorage.getItem(LAYOUT_PREFS_KEY);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as Partial<Record<VideoOrientation, Partial<ModeLayoutPrefs>>>;
+      return {
+        landscape: clampModeLayout('landscape', parsed.landscape),
+        portrait: clampModeLayout('portrait', parsed.portrait),
+      };
+    }
+    const rawV1 = localStorage.getItem(LEGACY_LAYOUT_PREFS_KEY);
+    if (rawV1) {
+      const parsedLegacy = JSON.parse(rawV1) as Partial<ModeLayoutPrefs>;
+      return {
+        landscape: clampModeLayout('landscape', parsedLegacy),
+        portrait: defaults.portrait,
+      };
+    }
+    return defaults;
   } catch {
-    return { leftPanePct: DEFAULT_LEFT_PANE_PCT, videoHeightVh: DEFAULT_VIDEO_HEIGHT_VH };
+    return defaults;
   }
+}
+
+function inferOrientationFromSheet(loadedSheet: DirectionSheet | null): VideoOrientation | null {
+  if (!loadedSheet) return null;
+  for (const row of loadedSheet.rows) {
+    if (!row.annotations) continue;
+    for (const ann of row.annotations) {
+      const br = ann.base_resolution;
+      if (br && br.width > 0 && br.height > 0) {
+        return detectVideoOrientation(br.width, br.height);
+      }
+    }
+  }
+  return null;
 }
 
 export default function App() {
@@ -159,53 +241,82 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  // Adjustable Video Area & Pane Layout State
-  const initialLayout = useMemo(() => loadLayoutPrefs(), []);
-  const [leftPanePct, setLeftPanePct] = useState<number>(initialLayout.leftPanePct);
-  const [videoHeightVh, setVideoHeightVh] = useState<number>(initialLayout.videoHeightVh);
+  // Video Orientation (9:16 Portrait vs 16:9 Landscape) & Dual-Mode Layout State
+  const [detectedOrientation, setDetectedOrientation] = useState<VideoOrientation>('landscape');
+  const [orientationOverride, setOrientationOverride] = useState<OrientationOverride>('auto');
+  const [showShortsGuide, setShowShortsGuide] = useState(false);
+  const lastLoadedVideoUrlRef = useRef<string>('');
+
+  const effectiveOrientation: VideoOrientation =
+    orientationOverride === 'auto' ? detectedOrientation : orientationOverride;
+  const isPortrait = effectiveOrientation === 'portrait';
+  const activeBounds = LAYOUT_BOUNDS[effectiveOrientation];
+
+  const [layoutPrefs, setLayoutPrefs] = useState<DualLayoutPrefs>(() => loadDualLayoutPrefs());
+  const activeLayout = layoutPrefs[effectiveOrientation];
+  const leftPanePct = activeLayout.leftPanePct;
+  const videoHeightVh = activeLayout.videoHeightVh;
+
   const [isVideoExpanded, setIsVideoExpanded] = useState(false);
   const [isResizingPane, setIsResizingPane] = useState(false);
-  const preExpandLayoutRef = useRef<{ leftPanePct: number; videoHeightVh: number } | null>(null);
+  const preExpandLayoutRef = useRef<ModeLayoutPrefs | null>(null);
   const workspaceRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     try {
-      localStorage.setItem(
-        LAYOUT_PREFS_KEY,
-        JSON.stringify({ leftPanePct, videoHeightVh })
-      );
+      localStorage.setItem(LAYOUT_PREFS_KEY, JSON.stringify(layoutPrefs));
     } catch {
       // Ignore storage write errors
     }
-  }, [leftPanePct, videoHeightVh]);
+  }, [layoutPrefs]);
 
-  const handleChangeVideoHeightVh = useCallback((nextVh: number) => {
-    const clamped = Math.min(74, Math.max(20, nextVh));
-    setVideoHeightVh(clamped);
-    setIsVideoExpanded(false);
-  }, []);
+  const updateActiveLayout = useCallback(
+    (updater: (prev: ModeLayoutPrefs, bounds: LayoutBounds) => ModeLayoutPrefs) => {
+      setLayoutPrefs((prev) => {
+        const bounds = LAYOUT_BOUNDS[effectiveOrientation];
+        const nextMode = clampModeLayout(
+          effectiveOrientation,
+          updater(prev[effectiveOrientation], bounds)
+        );
+        return { ...prev, [effectiveOrientation]: nextMode };
+      });
+    },
+    [effectiveOrientation]
+  );
+
+  const handleChangeVideoHeightVh = useCallback(
+    (nextVh: number) => {
+      updateActiveLayout((prev) => ({ ...prev, videoHeightVh: nextVh }));
+      setIsVideoExpanded(false);
+    },
+    [updateActiveLayout]
+  );
 
   const handleResetVideoHeight = useCallback(() => {
-    setVideoHeightVh(DEFAULT_VIDEO_HEIGHT_VH);
+    updateActiveLayout((prev, bounds) => ({
+      ...prev,
+      videoHeightVh: bounds.defaultVideoHeightVh,
+    }));
     setIsVideoExpanded(false);
-  }, []);
+  }, [updateActiveLayout]);
 
   const handleToggleExpandVideo = useCallback(() => {
     if (!isVideoExpanded) {
       preExpandLayoutRef.current = { leftPanePct, videoHeightVh };
-      setLeftPanePct(74);
-      setVideoHeightVh(68);
+      updateActiveLayout((_prev, bounds) => ({
+        leftPanePct: bounds.expandedLeftPanePct,
+        videoHeightVh: bounds.expandedVideoHeightVh,
+      }));
       setIsVideoExpanded(true);
     } else {
-      const prev = preExpandLayoutRef.current ?? {
-        leftPanePct: DEFAULT_LEFT_PANE_PCT,
-        videoHeightVh: DEFAULT_VIDEO_HEIGHT_VH,
-      };
-      setLeftPanePct(prev.leftPanePct);
-      setVideoHeightVh(prev.videoHeightVh);
+      const prevSaved = preExpandLayoutRef.current;
+      updateActiveLayout((_prev, bounds) => ({
+        leftPanePct: prevSaved?.leftPanePct ?? bounds.defaultLeftPanePct,
+        videoHeightVh: prevSaved?.videoHeightVh ?? bounds.defaultVideoHeightVh,
+      }));
       setIsVideoExpanded(false);
     }
-  }, [isVideoExpanded, leftPanePct, videoHeightVh]);
+  }, [isVideoExpanded, leftPanePct, videoHeightVh, updateActiveLayout]);
 
   const handlePaneResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -218,8 +329,8 @@ export default function App() {
     const rect = workspaceRef.current.getBoundingClientRect();
     if (rect.width <= 0) return;
     const pct = ((e.clientX - rect.left) / rect.width) * 100;
-    const clamped = Math.min(78, Math.max(36, Math.round(pct * 2) / 2));
-    setLeftPanePct(clamped);
+    const rounded = Math.round(pct * 2) / 2;
+    updateActiveLayout((prev) => ({ ...prev, leftPanePct: rounded }));
     setIsVideoExpanded(false);
   };
 
@@ -250,6 +361,23 @@ export default function App() {
     },
     []
   );
+
+  const handleToggleOrientation = useCallback(() => {
+    const nextMode: VideoOrientation = effectiveOrientation === 'portrait' ? 'landscape' : 'portrait';
+    setOrientationOverride(nextMode === detectedOrientation ? 'auto' : nextMode);
+    setIsVideoExpanded(false);
+    preExpandLayoutRef.current = null;
+    showToast(
+      nextMode === 'portrait'
+        ? '縦型（9:16）レイアウトへ切替ました'
+        : '横型（16:9）レイアウトへ切替ました',
+      'info'
+    );
+  }, [effectiveOrientation, detectedOrientation, showToast]);
+
+  const handleToggleShortsGuide = useCallback(() => {
+    setShowShortsGuide((prev) => !prev);
+  }, []);
 
   const selectedEpisode = useMemo(
     () => episodes.find((ep) => episodeKey(ep) === selectedEpKey) ?? null,
@@ -332,12 +460,30 @@ export default function App() {
     setSaveState('saved');
     setSelectedAnnotationId(null);
     setAnnotationUndoStack([]);
+    setOrientationOverride('auto');
+    setIsVideoExpanded(false);
+    preExpandLayoutRef.current = null;
     commentCursorRef.current = { rowId: '', start: null, end: null };
 
     const epCandidates = episodes.filter(
       (ep) => episodeKey(ep) !== episodeKey(selectedEpisode) && ep.has_video
     );
     setCompareEpisode(epCandidates[0] ?? null);
+
+    const resolveInitialOrientation = (loaded: DirectionSheet | null) => {
+      const currentVideo = videoRef.current;
+      if (
+        activeVideoUrl &&
+        lastLoadedVideoUrlRef.current === activeVideoUrl &&
+        currentVideo &&
+        currentVideo.videoWidth > 0 &&
+        currentVideo.videoHeight > 0
+      ) {
+        setDetectedOrientation(detectVideoOrientation(currentVideo.videoWidth, currentVideo.videoHeight));
+        return;
+      }
+      setDetectedOrientation(inferOrientationFromSheet(loaded) ?? 'landscape');
+    };
 
     const loadData = async () => {
       try {
@@ -350,6 +496,7 @@ export default function App() {
             setDuration(localSheet?.duration_sec ?? 0);
             setLastSavedAt(localSheet?.updated_at ?? null);
             setSrtEntries(parseSrt(selectedEpisode.local_srt_content ?? ''));
+            resolveInitialOrientation(localSheet);
           }
         } else {
           const [loadedSheet, srtRes] = await Promise.all([
@@ -361,6 +508,7 @@ export default function App() {
             setDuration(loadedSheet.duration_sec || 0);
             setLastSavedAt(loadedSheet.updated_at || null);
             setSrtEntries(srtRes.available ? parseSrt(srtRes.content) : []);
+            resolveInitialOrientation(loadedSheet);
           }
         }
       } catch (err) {
@@ -644,8 +792,11 @@ export default function App() {
     if (!rows || activeRowIndex < 0 || activeRowIndex >= rows.length) return;
     const activeRow = rows[activeRowIndex];
 
-    const maxW = 960;
-    const scale = Math.min(1, maxW / targetVideo.videoWidth);
+    const maxEdge = 1280;
+    const scale = Math.min(
+      1,
+      maxEdge / Math.max(targetVideo.videoWidth, targetVideo.videoHeight)
+    );
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(targetVideo.videoWidth * scale);
     canvas.height = Math.round(targetVideo.videoHeight * scale);
@@ -1231,6 +1382,11 @@ export default function App() {
       } else if (e.key === 'o' || e.key === 'O') {
         e.preventDefault();
         handleMarkOkAndNext();
+      } else if (e.key === 'g' || e.key === 'G') {
+        if (effectiveOrientation === 'portrait') {
+          e.preventDefault();
+          setShowShortsGuide((s) => !s);
+        }
       } else if (e.key === '?') {
         e.preventDefault();
         setIsShortcutHelpOpen(true);
@@ -1244,6 +1400,7 @@ export default function App() {
     isShortcutHelpOpen,
     promptPreviewText,
     previewCapture,
+    effectiveOrientation,
     handleTogglePlay,
     handlePauseAndFocusComment,
     handleTogglePickMode,
@@ -1375,207 +1532,241 @@ export default function App() {
           </div>
         </main>
       ) : (
-        <main
-          ref={workspaceRef}
-          style={{ '--left-pane-width': `${leftPanePct}%` } as React.CSSProperties}
-          className={`flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden ${
-            isResizingPane ? 'select-none cursor-col-resize' : ''
-          }`}
-        >
-          {/* Left Pane (Adjustable Width): Video Player + Timeline + Quick Comment Dock */}
-          <div className="lg:w-[var(--left-pane-width)] lg:shrink-0 flex flex-col min-h-0 border-b lg:border-b-0 border-[#222733]">
-            <VideoStage
-              videoRef={videoRef}
-              compareVideoRef={compareVideoRef}
-              videoUrl={activeVideoUrl}
-              episodeLabel={selectedEpisode?.episode_id ?? ''}
-              rows={rows}
-              activeRowIndex={activeRowIndex}
-              currentTime={currentTime}
-              duration={duration}
-              isPlaying={isPlaying}
-              playbackRate={playbackRate}
-              volume={volume}
-              isMuted={isMuted}
-              showSrtOverlay={showSrtOverlay}
+        (() => {
+          const quickCommentSection = isLoadingSheet ? (
+            <div className="flex-1 p-4 space-y-3 bg-[#0F1218]">
+              <div className="h-6 w-1/3 rounded bg-[#181C26] animate-pulse" />
+              <div className="h-14 w-full rounded bg-[#181C26] animate-pulse" />
+              <div className="h-24 w-full rounded bg-[#181C26] animate-pulse" />
+            </div>
+          ) : (
+            <QuickCommentDock
+              row={activeRow}
+              rowIndex={activeRowIndex}
+              totalRows={rows.length}
+              commentInputRef={commentInputRef}
+              showSrtComparison={showSrtOverlay}
               srtEntries={srtEntries}
-              compareMode={compareMode}
-              compareEpisode={compareEpisode}
-              compareVideoUrl={compareVideoUrl}
-              compareCandidates={compareCandidates}
-              abShowingCompare={abShowingCompare}
-              videoHeightVh={videoHeightVh}
-              isExpanded={isVideoExpanded}
-              pickModeEnabled={pickModeEnabled}
-              pickTool={pickTool}
-              coordBaseMode={coordBaseMode}
-              showAnnotations={showAnnotations}
-              canUndoAnnotation={annotationUndoStack.length > 0}
-              selectedAnnotationId={selectedAnnotationId}
-              onSelectAnnotation={setSelectedAnnotationId}
-              onTogglePickMode={handleTogglePickMode}
-              onChangePickTool={setPickTool}
-              onToggleCoordBaseMode={() =>
-                setCoordBaseMode((m) => (m === '1080p' ? 'native' : '1080p'))
-              }
-              onToggleShowAnnotations={() => setShowAnnotations((s) => !s)}
-              onEnsurePausedForPick={handleEnsurePausedForPick}
-              onAddAnnotation={handleAddAnnotation}
-              onUpdateAnnotation={handleUpdateAnnotation}
-              onDeleteAnnotation={handleDeleteAnnotation}
-              onUndoAnnotation={handleUndoAnnotation}
-              onChangeVideoHeightVh={handleChangeVideoHeightVh}
-              onResetVideoHeight={handleResetVideoHeight}
-              onToggleExpandVideo={handleToggleExpandVideo}
-              onTogglePlay={handleTogglePlay}
-              onSeek={handleSeek}
-              onSkip={handleSkip}
-              onChangePlaybackRate={setPlaybackRate}
-              onChangeVolume={(v) => {
-                setVolume(v);
-                if (v > 0 && isMuted) setIsMuted(false);
-              }}
-              onToggleMute={() => setIsMuted((m) => !m)}
-              onToggleSrtOverlay={() => setShowSrtOverlay((s) => !s)}
-              onChangeCompareMode={(mode) => {
-                setCompareMode(mode);
-                if (mode === 'off') setAbShowingCompare(false);
-              }}
-              onSelectCompareEpisode={(ep) => {
-                setCustomCompareUrl(null);
-                setCompareEpisode(ep);
-              }}
-              onToggleAbView={() => setAbShowingCompare((b) => !b)}
+              onUpdateRow={handleUpdateRow}
+              onMarkOkAndNext={handleMarkOkAndNext}
+              onJumpStep={handleJumpStep}
               onCaptureFrame={handleCaptureFrame}
-              onVideoLoadedMetadata={(dur) => setDuration(dur)}
-              onVideoTimeUpdate={(t) => {
-                if (!isPlaying) {
-                  setCurrentTime(t);
-                  if (rows.length > 0) {
-                    const idx = findActiveCueIndex(rows, t);
-                    if (idx >= 0) setActiveRowIndex(idx);
-                  }
+              onRemoveCapture={handleRemoveCapture}
+              onCopyCapture={handleCopyCapture}
+              onDownloadCapture={(cap) => downloadDataUrl(cap.label || 'frame.png', cap.data_url)}
+              onPreviewCapture={setPreviewCapture}
+              onCommitComment={handleCommitComment}
+              onCommentCursorChange={(start, end) => {
+                if (activeRow) {
+                  commentCursorRef.current = { rowId: activeRow.id, start, end };
                 }
               }}
-              onVideoPlayStateChange={setIsPlaying}
-              onJumpToRow={handleSelectRow}
+              selectedAnnotationId={selectedAnnotationId}
+              onSelectAnnotation={setSelectedAnnotationId}
+              onUpdateAnnotation={handleUpdateAnnotation}
+              onSyncAnnotationToComment={handleSyncAnnotationToComment}
+              onSeekToAnnotationTime={handleSeek}
+              onCopyAnnotationToken={handleCopyAnnotationToken}
+              onDeleteAnnotation={handleDeleteAnnotation}
             />
+          );
 
-            {isLoadingSheet ? (
-              <div className="flex-1 p-4 space-y-3 bg-[#0F1218]">
-                <div className="h-6 w-1/3 rounded bg-[#181C26] animate-pulse" />
-                <div className="h-14 w-full rounded bg-[#181C26] animate-pulse" />
-                <div className="h-24 w-full rounded bg-[#181C26] animate-pulse" />
-              </div>
-            ) : (
-              <QuickCommentDock
-                row={activeRow}
-                rowIndex={activeRowIndex}
-                totalRows={rows.length}
-                commentInputRef={commentInputRef}
-                showSrtComparison={showSrtOverlay}
-                srtEntries={srtEntries}
-                onUpdateRow={handleUpdateRow}
-                onMarkOkAndNext={handleMarkOkAndNext}
-                onJumpStep={handleJumpStep}
-                onCaptureFrame={handleCaptureFrame}
-                onRemoveCapture={handleRemoveCapture}
-                onCopyCapture={handleCopyCapture}
-                onDownloadCapture={(cap) => downloadDataUrl(cap.label || 'frame.png', cap.data_url)}
-                onPreviewCapture={setPreviewCapture}
-                onCommitComment={handleCommitComment}
-                onCommentCursorChange={(start, end) => {
-                  if (activeRow) {
-                    commentCursorRef.current = { rowId: activeRow.id, start, end };
-                  }
-                }}
-                selectedAnnotationId={selectedAnnotationId}
-                onSelectAnnotation={setSelectedAnnotationId}
-                onUpdateAnnotation={handleUpdateAnnotation}
-                onSyncAnnotationToComment={handleSyncAnnotationToComment}
-                onSeekToAnnotationTime={handleSeek}
-                onCopyAnnotationToken={handleCopyAnnotationToken}
-                onDeleteAnnotation={handleDeleteAnnotation}
-              />
-            )}
-          </div>
-
-          {/* Horizontal Split Resize Handle (Desktop) */}
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="動画ペインとシートペインの幅を調節（ドラッグまたは左右キー、ダブルクリックでリセット）"
-            aria-valuemin={36}
-            aria-valuemax={78}
-            aria-valuenow={Math.round(leftPanePct)}
-            tabIndex={0}
-            title="ドラッグで動画ペインとシートペインの横幅を調節（ダブルクリックで標準比率へ戻す）"
-            onPointerDown={handlePaneResizePointerDown}
-            onPointerMove={handlePaneResizePointerMove}
-            onPointerUp={handlePaneResizePointerUp}
-            onDoubleClick={() => {
-              setLeftPanePct(DEFAULT_LEFT_PANE_PCT);
-              setIsVideoExpanded(false);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-                setLeftPanePct((p) => Math.max(36, p - 2));
-                setIsVideoExpanded(false);
-              } else if (e.key === 'ArrowRight') {
-                e.preventDefault();
-                setLeftPanePct((p) => Math.min(78, p + 2));
-                setIsVideoExpanded(false);
-              }
-            }}
-            className={`hidden lg:flex w-2 shrink-0 items-center justify-center border-x border-[#1E232E] cursor-col-resize select-none transition-colors group focus-visible:outline-none focus-visible:bg-blue-500/20 ${
-              isResizingPane ? 'bg-blue-500/25' : 'bg-[#0D1016] hover:bg-blue-500/15'
-            }`}
-          >
-            <div
-              className={`w-1 h-10 rounded-full transition-colors ${
-                isResizingPane ? 'bg-blue-400' : 'bg-[#2C3344] group-hover:bg-blue-400/80'
+          return (
+            <main
+              ref={workspaceRef}
+              style={{ '--left-pane-width': `${leftPanePct}%` } as React.CSSProperties}
+              className={`flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden ${
+                isResizingPane ? 'select-none cursor-col-resize' : ''
               }`}
-            />
-          </div>
+            >
+              {/* Left Pane (Adjustable Width): Video Player + Timeline (+ Quick Comment Dock in Landscape) */}
+              <div
+                className={`lg:w-[var(--left-pane-width)] lg:shrink-0 flex flex-col min-h-0 border-b lg:border-b-0 border-[#222733] ${
+                  isPortrait ? 'lg:min-w-[340px] bg-[#0B0D11]' : ''
+                }`}
+              >
+                <VideoStage
+                  videoRef={videoRef}
+                  compareVideoRef={compareVideoRef}
+                  videoUrl={activeVideoUrl}
+                  episodeLabel={selectedEpisode?.episode_id ?? ''}
+                  rows={rows}
+                  activeRowIndex={activeRowIndex}
+                  currentTime={currentTime}
+                  duration={duration}
+                  isPlaying={isPlaying}
+                  playbackRate={playbackRate}
+                  volume={volume}
+                  isMuted={isMuted}
+                  showSrtOverlay={showSrtOverlay}
+                  srtEntries={srtEntries}
+                  compareMode={compareMode}
+                  compareEpisode={compareEpisode}
+                  compareVideoUrl={compareVideoUrl}
+                  compareCandidates={compareCandidates}
+                  abShowingCompare={abShowingCompare}
+                  orientation={effectiveOrientation}
+                  orientationOverride={orientationOverride}
+                  showShortsGuide={showShortsGuide}
+                  videoHeightVh={videoHeightVh}
+                  minVideoHeightVh={activeBounds.minVideoHeightVh}
+                  maxVideoHeightVh={activeBounds.maxVideoHeightVh}
+                  isExpanded={isVideoExpanded}
+                  pickModeEnabled={pickModeEnabled}
+                  pickTool={pickTool}
+                  coordBaseMode={coordBaseMode}
+                  showAnnotations={showAnnotations}
+                  canUndoAnnotation={annotationUndoStack.length > 0}
+                  selectedAnnotationId={selectedAnnotationId}
+                  onSelectAnnotation={setSelectedAnnotationId}
+                  onTogglePickMode={handleTogglePickMode}
+                  onChangePickTool={setPickTool}
+                  onToggleCoordBaseMode={() =>
+                    setCoordBaseMode((m) => (m === '1080p' ? 'native' : '1080p'))
+                  }
+                  onToggleShowAnnotations={() => setShowAnnotations((s) => !s)}
+                  onToggleOrientation={handleToggleOrientation}
+                  onToggleShortsGuide={handleToggleShortsGuide}
+                  onEnsurePausedForPick={handleEnsurePausedForPick}
+                  onAddAnnotation={handleAddAnnotation}
+                  onUpdateAnnotation={handleUpdateAnnotation}
+                  onDeleteAnnotation={handleDeleteAnnotation}
+                  onUndoAnnotation={handleUndoAnnotation}
+                  onChangeVideoHeightVh={handleChangeVideoHeightVh}
+                  onResetVideoHeight={handleResetVideoHeight}
+                  onToggleExpandVideo={handleToggleExpandVideo}
+                  onTogglePlay={handleTogglePlay}
+                  onSeek={handleSeek}
+                  onSkip={handleSkip}
+                  onChangePlaybackRate={setPlaybackRate}
+                  onChangeVolume={(v) => {
+                    setVolume(v);
+                    if (v > 0 && isMuted) setIsMuted(false);
+                  }}
+                  onToggleMute={() => setIsMuted((m) => !m)}
+                  onToggleSrtOverlay={() => setShowSrtOverlay((s) => !s)}
+                  onChangeCompareMode={(mode) => {
+                    setCompareMode(mode);
+                    if (mode === 'off') setAbShowingCompare(false);
+                  }}
+                  onSelectCompareEpisode={(ep) => {
+                    setCustomCompareUrl(null);
+                    setCompareEpisode(ep);
+                  }}
+                  onToggleAbView={() => setAbShowingCompare((b) => !b)}
+                  onCaptureFrame={handleCaptureFrame}
+                  onVideoLoadedMetadata={(dur, vw, vh) => {
+                    if (dur > 0) setDuration(dur);
+                    if (vw > 0 && vh > 0) {
+                      lastLoadedVideoUrlRef.current = activeVideoUrl;
+                      setDetectedOrientation(detectVideoOrientation(vw, vh));
+                    }
+                  }}
+                  onVideoTimeUpdate={(t) => {
+                    if (!isPlaying) {
+                      setCurrentTime(t);
+                      if (rows.length > 0) {
+                        const idx = findActiveCueIndex(rows, t);
+                        if (idx >= 0) setActiveRowIndex(idx);
+                      }
+                    }
+                  }}
+                  onVideoPlayStateChange={setIsPlaying}
+                  onJumpToRow={handleSelectRow}
+                />
 
-          {/* Right Pane (Flexible Remaining Width): Synchronized Direction Cue Sheet */}
-          <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-            {isLoadingSheet ? (
-              <div className="p-4 space-y-3 bg-[#11141B] h-full">
-                {Array.from({ length: 6 }).map((_, i) => (
-                  <div key={i} className="h-20 rounded bg-[#171B24] animate-pulse" />
-                ))}
+                {!isPortrait && quickCommentSection}
               </div>
-            ) : (
-              <CueSheetPane
-                rows={rows}
-                activeRowIndex={activeRowIndex}
-                isPlaying={isPlaying}
-                filterMode={filterMode}
-                selectedTagFilter={selectedTagFilter}
-                searchQuery={searchQuery}
-                saveState={saveState}
-                lastSavedAt={lastSavedAt}
-                includeExtraCsvColumns={includeExtraCsvColumns}
-                isLocalMode={selectedEpisode?.source === 'local'}
-                onChangeFilterMode={setFilterMode}
-                onChangeTagFilter={setSelectedTagFilter}
-                onChangeSearchQuery={setSearchQuery}
-                onSelectRow={handleSelectRow}
-                onQuickMarkOk={(rowId) => handleUpdateRow(rowId, { status: 'ok' })}
-                onRetrySave={() => {
-                  if (latestSheetRef.current && selectedEpisode) {
-                    persistSheetNow(latestSheetRef.current, selectedEpisode);
+
+              {/* Horizontal Split Resize Handle (Desktop) */}
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="動画ペインとシートペインの幅を調節（ドラッグまたは左右キー、ダブルクリックでリセット）"
+                aria-valuemin={activeBounds.minLeftPanePct}
+                aria-valuemax={activeBounds.maxLeftPanePct}
+                aria-valuenow={Math.round(leftPanePct)}
+                tabIndex={0}
+                title="ドラッグで動画ペインとシートペインの横幅を調節（ダブルクリックで標準比率へ戻す）"
+                onPointerDown={handlePaneResizePointerDown}
+                onPointerMove={handlePaneResizePointerMove}
+                onPointerUp={handlePaneResizePointerUp}
+                onDoubleClick={() => {
+                  updateActiveLayout((prev, bounds) => ({
+                    ...prev,
+                    leftPanePct: bounds.defaultLeftPanePct,
+                  }));
+                  setIsVideoExpanded(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    updateActiveLayout((prev) => ({ ...prev, leftPanePct: prev.leftPanePct - 2 }));
+                    setIsVideoExpanded(false);
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    updateActiveLayout((prev) => ({ ...prev, leftPanePct: prev.leftPanePct + 2 }));
+                    setIsVideoExpanded(false);
                   }
                 }}
-                onToggleExtraCsvColumns={() => setIncludeExtraCsvColumns((v) => !v)}
-                onExportCsv={handleExportCsv}
-                onDownloadJson={handleDownloadJson}
-              />
-            )}
-          </div>
-        </main>
+                className={`hidden lg:flex w-2 shrink-0 items-center justify-center border-x border-[#1E232E] cursor-col-resize select-none transition-colors group focus-visible:outline-none focus-visible:bg-blue-500/20 ${
+                  isResizingPane ? 'bg-blue-500/25' : 'bg-[#0D1016] hover:bg-blue-500/15'
+                }`}
+              >
+                <div
+                  className={`w-1 h-10 rounded-full transition-colors ${
+                    isResizingPane ? 'bg-blue-400' : 'bg-[#2C3344] group-hover:bg-blue-400/80'
+                  }`}
+                />
+              </div>
+
+              {/* Right Pane (Flexible Remaining Width): Synchronized Direction Cue Sheet (+ Quick Comment Dock in Portrait) */}
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+                <div className="flex-1 min-h-0 flex flex-col">
+                  {isLoadingSheet ? (
+                    <div className="p-4 space-y-3 bg-[#11141B] h-full">
+                      {Array.from({ length: 6 }).map((_, i) => (
+                        <div key={i} className="h-20 rounded bg-[#171B24] animate-pulse" />
+                      ))}
+                    </div>
+                  ) : (
+                    <CueSheetPane
+                      rows={rows}
+                      activeRowIndex={activeRowIndex}
+                      isPlaying={isPlaying}
+                      filterMode={filterMode}
+                      selectedTagFilter={selectedTagFilter}
+                      searchQuery={searchQuery}
+                      saveState={saveState}
+                      lastSavedAt={lastSavedAt}
+                      includeExtraCsvColumns={includeExtraCsvColumns}
+                      isLocalMode={selectedEpisode?.source === 'local'}
+                      onChangeFilterMode={setFilterMode}
+                      onChangeTagFilter={setSelectedTagFilter}
+                      onChangeSearchQuery={setSearchQuery}
+                      onSelectRow={handleSelectRow}
+                      onQuickMarkOk={(rowId) => handleUpdateRow(rowId, { status: 'ok' })}
+                      onRetrySave={() => {
+                        if (latestSheetRef.current && selectedEpisode) {
+                          persistSheetNow(latestSheetRef.current, selectedEpisode);
+                        }
+                      }}
+                      onToggleExtraCsvColumns={() => setIncludeExtraCsvColumns((v) => !v)}
+                      onExportCsv={handleExportCsv}
+                      onDownloadJson={handleDownloadJson}
+                    />
+                  )}
+                </div>
+
+                {isPortrait && (
+                  <div className="h-[40%] min-h-[250px] max-h-[460px] shrink-0 border-t border-[#222733] flex flex-col min-w-0">
+                    {quickCommentSection}
+                  </div>
+                )}
+              </div>
+            </main>
+          );
+        })()
       )}
 
       {/* Local Import Modal */}

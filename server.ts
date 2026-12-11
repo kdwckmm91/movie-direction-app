@@ -151,14 +151,69 @@ function serializeDirectionCsv(sheet: DirectionSheetRecord, includeExtraColumns:
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
 
+function readValidBaseResolution(val: unknown): { width: number; height: number } | null {
+  if (!val || typeof val !== 'object') return null;
+  const obj = val as Record<string, unknown>;
+  if (
+    typeof obj.width === 'number' &&
+    Number.isFinite(obj.width) &&
+    obj.width > 0 &&
+    typeof obj.height === 'number' &&
+    Number.isFinite(obj.height) &&
+    obj.height > 0
+  ) {
+    return {
+      width: Math.min(7680, Math.round(obj.width)),
+      height: Math.min(7680, Math.round(obj.height)),
+    };
+  }
+  return null;
+}
+
 function sanitizeSheetPayload(
   raw: unknown,
   channel: string,
-  episodeId: string
+  episodeId: string,
+  existingSheet?: DirectionSheetRecord | null
 ): DirectionSheetRecord | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   if (!Array.isArray(obj.rows)) return null;
+
+  // Collect saved base_resolution references by annotation ID and a sheet-level fallback
+  const existingResByAnnId = new Map<string, { width: number; height: number }>();
+  let fallbackBaseRes: { width: number; height: number } | null = null;
+
+  if (existingSheet && Array.isArray(existingSheet.rows)) {
+    for (const row of existingSheet.rows) {
+      if (!Array.isArray(row.annotations)) continue;
+      for (const ann of row.annotations) {
+        const res = readValidBaseResolution(ann?.base_resolution);
+        if (res) {
+          if (typeof ann.id === 'string') existingResByAnnId.set(ann.id, res);
+          if (!fallbackBaseRes) fallbackBaseRes = res;
+        }
+      }
+    }
+  }
+
+  // Also check incoming payload annotations for any valid base_resolution if existing sheet had none
+  if (!fallbackBaseRes) {
+    for (const item of obj.rows) {
+      if (!item || typeof item !== 'object') continue;
+      const anns = (item as Record<string, unknown>).annotations;
+      if (!Array.isArray(anns)) continue;
+      for (const ann of anns) {
+        if (!ann || typeof ann !== 'object') continue;
+        const res = readValidBaseResolution((ann as Record<string, unknown>).base_resolution);
+        if (res) {
+          fallbackBaseRes = res;
+          break;
+        }
+      }
+      if (fallbackBaseRes) break;
+    }
+  }
 
   const sanitizedRows: DirectionRowRecord[] = [];
   for (let i = 0; i < obj.rows.length; i++) {
@@ -200,18 +255,14 @@ function sanitizeSheetPayload(
           .slice(0, 32)
           .map((a): DirectionAnnotationRecord | null => {
             const type = a.type as DirectionAnnotationRecord['type'];
-            const baseRaw =
-              a.base_resolution && typeof a.base_resolution === 'object'
-                ? (a.base_resolution as Record<string, unknown>)
-                : {};
-            const baseW =
-              typeof baseRaw.width === 'number' && Number.isFinite(baseRaw.width) && baseRaw.width > 0
-                ? baseRaw.width
-                : 1920;
-            const baseH =
-              typeof baseRaw.height === 'number' && Number.isFinite(baseRaw.height) && baseRaw.height > 0
-                ? baseRaw.height
-                : 1080;
+            const annId = String(a.id).slice(0, 64);
+            const resolvedBase =
+              readValidBaseResolution(a.base_resolution) ??
+              existingResByAnnId.get(annId) ??
+              fallbackBaseRes ??
+              { width: 1920, height: 1080 };
+            const baseW = resolvedBase.width;
+            const baseH = resolvedBase.height;
 
             const readPoint = (val: unknown): CoordPointRecord | null => {
               if (!val || typeof val !== 'object') return null;
@@ -524,18 +575,30 @@ async function startServer() {
       return;
     }
 
-    const sanitized = sanitizeSheetPayload(req.body, channel, episodeId);
-    if (!sanitized) {
-      res.status(400).json({ error: 'シートデータの形式が正しくありません。' });
-      return;
-    }
-
     try {
       const dirStat = await fsp.stat(outputDir);
       if (!dirStat.isDirectory()) {
         res.status(404).json({ error: 'エピソードの output ディレクトリが見つかりません。' });
         return;
       }
+
+      let existingSheet: DirectionSheetRecord | null = null;
+      try {
+        const existingRaw = await fsp.readFile(sheetPath, 'utf8');
+        const parsed = JSON.parse(existingRaw);
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.rows)) {
+          existingSheet = parsed as DirectionSheetRecord;
+        }
+      } catch {
+        // Sheet may not exist yet on first save
+      }
+
+      const sanitized = sanitizeSheetPayload(req.body, channel, episodeId, existingSheet);
+      if (!sanitized) {
+        res.status(400).json({ error: 'シートデータの形式が正しくありません。' });
+        return;
+      }
+
       await atomicWriteFile(sheetPath, JSON.stringify(sanitized, null, 2) + '\n');
       res.json({ ok: true, updated_at: sanitized.updated_at });
     } catch (err: unknown) {

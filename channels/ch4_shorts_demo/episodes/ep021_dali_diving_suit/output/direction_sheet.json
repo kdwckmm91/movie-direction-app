@@ -1,0 +1,82 @@
+{
+  "episode_id": "ep021_dali_diving_suit",
+  "channel": "ch4_shorts_demo",
+  "fps": 30,
+  "duration_sec": 18,
+  "updated_at": "2026-12-10T17:10:00.000Z",
+  "rows": [
+    {
+      "id": "s01_hook__0",
+      "beat_id": "s01_hook",
+      "cue_index": 0,
+      "time_label": "00:00 - 00:04.5",
+      "start_sec": 0,
+      "end_sec": 4.5,
+      "narration": "1936年、サルバドール・ダリは本物の潜水服を着て講演を始めました。",
+      "current_direction": "[shorts_hook] / 潜水服ポートレート＋見出しテロップ（上部セーフエリア内）",
+      "direction_comment": "タイトル文字が右上の検索アイコン帯に近づきすぎないよう中央配置を確認。[座標: (540, 960)]",
+      "tags": [
+        "レイアウト"
+      ],
+      "status": "needs_fix",
+      "annotations": [
+        {
+          "id": "ann_shorts_demo_center",
+          "type": "point",
+          "time_sec": 2,
+          "base_resolution": {
+            "width": 1080,
+            "height": 1920
+          },
+          "point": {
+            "x": 540,
+            "y": 960
+          },
+          "inserted_text": "[座標: (540, 960)]"
+        }
+      ]
+    },
+    {
+      "id": "s02_incident__0",
+      "beat_id": "s02_incident",
+      "cue_index": 0,
+      "time_label": "00:04.5 - 00:09.0",
+      "start_sec": 4.5,
+      "end_sec": 9,
+      "narration": "ところがヘルメットのボルトが固く締まり、ダリは壇上で窒息しかけてしまいます。",
+      "current_direction": "[tension_zoom] / ヘルメット周囲ズーム＆赤枠ハイライト",
+      "direction_comment": "",
+      "tags": [],
+      "status": "unreviewed"
+    },
+    {
+      "id": "s03_reaction__0",
+      "beat_id": "s03_reaction",
+      "cue_index": 0,
+      "time_label": "00:09.0 - 00:13.5",
+      "start_sec": 9,
+      "end_sec": 13.5,
+      "narration": "必死に身振りをするダリを、観客は「前衛的なパフォーマンスだ」と大絶賛しました。",
+      "current_direction": "[caption_pop] / 観客リアクション＋下段テロップ（下部UI帯の直上に配置）",
+      "direction_comment": "右端のいいねボタン帯と人物イラストの肩が干渉していないか Shorts ガイドで確認。",
+      "tags": [
+        "字幕",
+        "レイアウト"
+      ],
+      "status": "needs_fix"
+    },
+    {
+      "id": "s04_outro__0",
+      "beat_id": "s04_outro",
+      "cue_index": 0,
+      "time_label": "00:13.5 - 00:18.0",
+      "start_sec": 13.5,
+      "end_sec": 18,
+      "narration": "芸術と現実の境界すら笑いに変えた、シュルレアリスム史に残る珍事件でした。",
+      "current_direction": "[shorts_outro] / 締めテロップ＆チャンネル登録誘導カード",
+      "direction_comment": "",
+      "tags": [],
+      "status": "ok"
+    }
+  ]
+}
