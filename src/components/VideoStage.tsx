@@ -39,7 +39,8 @@ import { PLAYBACK_RATES, STATUS_META } from '../types/direction';
 import {
   clientToVideoCoords,
   detectVideoOrientation,
-  findSrtAtTime,
+  findSrtsAtTime,
+  formatSrtTimecode,
   formatTimecode,
   getRenderedVideoRect,
   getStandard1080pResolution,
@@ -257,7 +258,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   }, [compareMode, compareVideoUrl, isPlaying, playbackRate, currentTime, compareVideoRef, videoRef]);
 
   const activeRow = activeRowIndex >= 0 ? rows[activeRowIndex] : null;
-  const activeSrt = showSrtOverlay ? findSrtAtTime(srtEntries, currentTime) : null;
+  const activeSrts = showSrtOverlay ? findSrtsAtTime(srtEntries, currentTime) : [];
   const effectiveDuration = duration > 0 ? duration : rows.reduce((m, r) => Math.max(m, r.end_sec), 60);
   const progressPercent = effectiveDuration > 0 ? Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100)) : 0;
 
@@ -535,7 +536,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             )}
 
             {/* FR-05: SRT Overlay constrained strictly to rendered video width */}
-            {showSrtOverlay && activeSrt && (
+            {showSrtOverlay && activeSrts.length > 0 && (
               <div
                 style={
                   primaryVideoRect && primaryVideoRect.width > 20
@@ -547,23 +548,28 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                       }
                     : undefined
                 }
-                className={`pointer-events-none absolute z-10 flex items-end justify-center px-2.5 pb-3 ${
+                className={`pointer-events-none absolute z-10 flex flex-col items-center justify-end gap-1.5 px-2.5 pb-3 ${
                   primaryVideoRect && primaryVideoRect.width > 20 ? '' : 'inset-0'
                 }`}
               >
-                <div className="max-w-[92%] rounded-md bg-black/82 border border-blue-400/40 px-3 py-1.5 text-center shadow-lg">
-                  <div className="text-[10px] font-mono text-blue-300 mb-0.5 tabular-nums">
-                    SRT #{activeSrt.index} · {formatTimecode(activeSrt.start_sec, true)} –{' '}
-                    {formatTimecode(activeSrt.end_sec, true)}
-                  </div>
-                  <p
-                    className={`leading-snug text-white whitespace-pre-line font-medium break-words ${
-                      isPortrait ? 'text-xs' : 'text-sm'
-                    }`}
+                {activeSrts.map((activeSrt) => (
+                  <div
+                    key={`${activeSrt.index}_${activeSrt.start_sec}`}
+                    className="max-w-[92%] rounded-md bg-black/82 border border-blue-400/40 px-3 py-1.5 text-center shadow-lg"
                   >
-                    {activeSrt.text}
-                  </p>
-                </div>
+                    <div className="text-[10px] font-mono text-blue-300 mb-0.5 tabular-nums">
+                      SRT #{activeSrt.index} · {formatSrtTimecode(activeSrt.start_sec)} –{' '}
+                      {formatSrtTimecode(activeSrt.end_sec)}
+                    </div>
+                    <p
+                      className={`leading-snug text-white whitespace-pre-line font-medium break-words ${
+                        isPortrait ? 'text-xs' : 'text-sm'
+                      }`}
+                    >
+                      {activeSrt.text}
+                    </p>
+                  </div>
+                ))}
               </div>
             )}
           </div>

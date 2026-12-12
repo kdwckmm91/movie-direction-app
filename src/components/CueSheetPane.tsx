@@ -5,6 +5,7 @@ import {
   Check,
   Crosshair,
   Download,
+  Eraser,
   FileSpreadsheet,
   Play,
   RotateCcw,
@@ -32,6 +33,7 @@ interface CueSheetPaneProps {
   onQuickMarkOk: (rowId: string) => void;
   onRetrySave: () => void;
   onToggleExtraCsvColumns: () => void;
+  onOpenBulkClear: () => void;
   onExportCsv: () => void;
   onDownloadJson: () => void;
 }
@@ -54,6 +56,7 @@ export const CueSheetPane: React.FC<CueSheetPaneProps> = ({
   onQuickMarkOk,
   onRetrySave,
   onToggleExtraCsvColumns,
+  onOpenBulkClear,
   onExportCsv,
   onDownloadJson,
 }) => {
@@ -146,6 +149,17 @@ export const CueSheetPane: React.FC<CueSheetPaneProps> = ({
           </div>
 
           <div className="h-3.5 w-px bg-[#252A36]" />
+
+          <button
+            type="button"
+            onClick={onOpenBulkClear}
+            disabled={rows.length === 0}
+            title="条件を指定して過去のディレクション記載を一括クリア"
+            className="h-7 px-2.5 rounded-md bg-[#1A1F2B] hover:bg-rose-500/15 hover:border-rose-500/40 hover:text-rose-200 disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3242] text-xs font-medium text-[#CBD5E1] flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Eraser className="w-3.5 h-3.5 text-rose-400" />
+            <span>一括クリア</span>
+          </button>
 
           <button
             type="button"

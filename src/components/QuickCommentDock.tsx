@@ -23,6 +23,7 @@ import { CORRECTION_TAGS, STATUS_META } from '../types/direction';
 import {
   findOverlappingSrts,
   formatAnnotationToken,
+  formatSrtTimecode,
   formatTimecode,
   normalizeAngleDeg,
   roundCoord,
@@ -96,13 +97,17 @@ export const QuickCommentDock: React.FC<QuickCommentDockProps> = ({
   const toggleTag = (tag: string) => {
     const exists = row.tags.includes(tag);
     const nextTags = exists ? row.tags.filter((t) => t !== tag) : [...row.tags, tag];
-    onUpdateRow(row.id, { tags: nextTags });
+    const patch: Partial<DirectionRow> = { tags: nextTags };
+    if (!exists && row.status !== 'needs_fix') {
+      patch.status = 'needs_fix';
+    }
+    onUpdateRow(row.id, patch);
   };
 
   const handleCommentChange = (value: string) => {
     const patch: Partial<DirectionRow> = { direction_comment: value };
-    // Automatically flag unreviewed rows as needs_fix once user writes a comment
-    if (value.trim().length > 0 && row.status === 'unreviewed') {
+    // Automatically switch status to needs_fix whenever direction comment is newly written or edited
+    if (value !== row.direction_comment && value.trim().length > 0 && row.status !== 'needs_fix') {
       patch.status = 'needs_fix';
     }
     onUpdateRow(row.id, patch);
@@ -223,7 +228,7 @@ export const QuickCommentDock: React.FC<QuickCommentDockProps> = ({
                     className="flex items-baseline gap-2.5 text-xs border-t border-[#1E2738] first:border-t-0 pt-1.5 first:pt-0"
                   >
                     <span className="font-mono tabular-nums text-[11px] text-blue-300 shrink-0">
-                      #{s.index} {formatTimecode(s.start_sec, true)}–{formatTimecode(s.end_sec, true)}
+                      #{s.index} {formatSrtTimecode(s.start_sec)} – {formatSrtTimecode(s.end_sec)}
                     </span>
                     <span className="text-[#E2E8F0] whitespace-pre-line">{s.text}</span>
                   </div>

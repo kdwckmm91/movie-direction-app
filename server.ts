@@ -103,6 +103,56 @@ function resolveSafeFile(outputDir: string, filename: string): string | null {
   return target;
 }
 
+async function findSubtitleFile(outputDir: string): Promise<string | null> {
+  const canonical = resolveSafeFile(outputDir, 'subtitles.srt');
+  if (canonical) {
+    try {
+      const st = await fsp.stat(canonical);
+      if (st.isFile()) return canonical;
+    } catch {
+      // fall through to scan for other .srt/.vtt files
+    }
+  }
+  try {
+    const entries = await fsp.readdir(outputDir, { withFileTypes: true });
+    const candidates = entries
+      .filter((e) => e.isFile() && /\.(srt|vtt)$/i.test(e.name))
+      .map((e) => e.name)
+      .sort((a, b) => {
+        const aIsSrt = a.toLowerCase().endsWith('.srt') ? 0 : 1;
+        const bIsSrt = b.toLowerCase().endsWith('.srt') ? 0 : 1;
+        return aIsSrt - bIsSrt || a.localeCompare(b);
+      });
+    for (const name of candidates) {
+      const safe = resolveSafeFile(outputDir, name);
+      if (safe) return safe;
+    }
+  } catch {
+    // directory unreadable
+  }
+  return null;
+}
+
+function decodeSubtitleBuffer(buf: Buffer): string {
+  if (buf.length >= 2) {
+    if (buf[0] === 0xff && buf[1] === 0xfe) {
+      return new TextDecoder('utf-16le').decode(buf);
+    }
+    if (buf[0] === 0xfe && buf[1] === 0xff) {
+      return new TextDecoder('utf-16be').decode(buf);
+    }
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    try {
+      return new TextDecoder('shift_jis').decode(buf);
+    } catch {
+      return buf.toString('utf8');
+    }
+  }
+}
+
 async function atomicWriteFile(filePath: string, content: string): Promise<void> {
   const dir = path.dirname(filePath);
   await fsp.mkdir(dir, { recursive: true });
@@ -436,8 +486,7 @@ async function scanEpisodes() {
 
         const videoPath = resolveSafeFile(outputDir, 'final.mp4');
         const sheetPath = resolveSafeFile(outputDir, 'direction_sheet.json');
-        const srtPath = resolveSafeFile(outputDir, 'subtitles.srt');
-        if (!videoPath || !sheetPath || !srtPath) continue;
+        if (!videoPath || !sheetPath) continue;
 
         let hasVideo = false;
         let videoSize = 0;
@@ -478,13 +527,7 @@ async function scanEpisodes() {
           // sheet missing or invalid
         }
 
-        let hasSrt = false;
-        try {
-          const stat = await fsp.stat(srtPath);
-          hasSrt = stat.isFile();
-        } catch {
-          // srt missing
-        }
+        const hasSrt = Boolean(await findSubtitleFile(outputDir));
 
         if (hasVideo || hasSheet) {
           results.push({
@@ -672,14 +715,15 @@ async function startServer() {
       return;
     }
 
-    const srtPath = resolveSafeFile(outputDir, 'subtitles.srt');
+    const srtPath = await findSubtitleFile(outputDir);
     if (!srtPath) {
-      res.status(400).json({ error: '不正なファイルパスです。' });
+      res.json({ available: false, content: '' });
       return;
     }
 
     try {
-      const content = await fsp.readFile(srtPath, 'utf8');
+      const rawBuf = await fsp.readFile(srtPath);
+      const content = decodeSubtitleBuffer(rawBuf);
       res.json({ available: true, content });
     } catch {
       res.json({ available: false, content: '' });

@@ -8,6 +8,7 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
+import { BulkClearModal, type BulkClearPayload } from './components/BulkClearModal';
 import { CueSheetPane } from './components/CueSheetPane';
 import { LocalImportModal } from './components/LocalImportModal';
 import { QuickCommentDock } from './components/QuickCommentDock';
@@ -235,6 +236,7 @@ export default function App() {
 
   // Modals & Feedback
   const [isLocalImportOpen, setIsLocalImportOpen] = useState(false);
+  const [isBulkClearOpen, setIsBulkClearOpen] = useState(false);
   const [isShortcutHelpOpen, setIsShortcutHelpOpen] = useState(false);
   const [promptPreviewText, setPromptPreviewText] = useState<string | null>(null);
   const [previewCapture, setPreviewCapture] = useState<FrameCapture | null>(null);
@@ -345,7 +347,8 @@ export default function App() {
     (
       message: string,
       tone: ToastState['tone'] = 'info',
-      action?: { label: string; onClick: () => void }
+      action?: { label: string; onClick: () => void },
+      durationMs = 3600
     ) => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       setToast({
@@ -357,7 +360,7 @@ export default function App() {
       });
       toastTimerRef.current = window.setTimeout(() => {
         setToast(null);
-      }, 3600);
+      }, durationMs);
     },
     []
   );
@@ -657,6 +660,103 @@ export default function App() {
     [scheduleSave]
   );
 
+  const handleBulkClear = useCallback(
+    (payload: BulkClearPayload) => {
+      const prevSheet = latestSheetRef.current;
+      const epSnapshot = selectedEpisode;
+      if (!prevSheet || !epSnapshot || payload.targetRowIds.length === 0) return;
+
+      const targetSet = new Set(payload.targetRowIds);
+      let changedCount = 0;
+
+      const nextRows: DirectionRow[] = prevSheet.rows.map((row) => {
+        if (!targetSet.has(row.id)) return row;
+
+        let changed = false;
+        const nextRow: DirectionRow = { ...row };
+
+        if (payload.clearComment && row.direction_comment.length > 0) {
+          nextRow.direction_comment = '';
+          changed = true;
+        }
+        if (payload.clearTags && row.tags.length > 0) {
+          nextRow.tags = [];
+          changed = true;
+        }
+        if (payload.clearAnnotations && (row.annotations?.length ?? 0) > 0) {
+          nextRow.annotations = [];
+          changed = true;
+        }
+        if (payload.clearCaptures && (row.captures?.length ?? 0) > 0) {
+          nextRow.captures = [];
+          changed = true;
+        }
+        if (payload.statusAction !== 'keep' && row.status !== payload.statusAction) {
+          nextRow.status = payload.statusAction;
+          changed = true;
+        }
+
+        if (changed) {
+          changedCount += 1;
+          return nextRow;
+        }
+        return row;
+      });
+
+      if (changedCount === 0) {
+        showToast('条件に一致する消去対象データはありませんでした', 'info');
+        return;
+      }
+
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      const nextSheet: DirectionSheet = {
+        ...prevSheet,
+        rows: nextRows,
+      };
+      const undoSnapshot: DirectionSheet = {
+        ...prevSheet,
+        rows: prevSheet.rows.map((r) => ({
+          ...r,
+          tags: [...r.tags],
+          annotations: r.annotations ? r.annotations.map((a) => ({ ...a })) : undefined,
+          captures: r.captures ? r.captures.map((c) => ({ ...c })) : undefined,
+        })),
+      };
+
+      setSheet(nextSheet);
+      latestSheetRef.current = nextSheet;
+      if (payload.clearAnnotations) {
+        setSelectedAnnotationId(null);
+        setAnnotationUndoStack([]);
+      }
+      persistSheetNow(nextSheet, epSnapshot);
+
+      showToast(
+        `${changedCount}件の Cue のディレクション記載を一括クリアしました`,
+        'success',
+        {
+          label: '元に戻す',
+          onClick: () => {
+            if (saveTimerRef.current) {
+              window.clearTimeout(saveTimerRef.current);
+              saveTimerRef.current = null;
+            }
+            setSheet(undoSnapshot);
+            latestSheetRef.current = undoSnapshot;
+            persistSheetNow(undoSnapshot, epSnapshot);
+            showToast('一括クリアを取り消して元に戻しました', 'info');
+          },
+        },
+        8000
+      );
+    },
+    [selectedEpisode, persistSheetNow, showToast]
+  );
+
   const handleSeek = useCallback(
     (timeSec: number) => {
       const vid = videoRef.current;
@@ -816,6 +916,7 @@ export default function App() {
     const existing = activeRow.captures ?? [];
     handleUpdateRow(activeRow.id, {
       captures: [...existing.slice(-5), newCapture],
+      status: 'needs_fix',
     });
 
     // Also attempt copying PNG directly to clipboard
@@ -996,10 +1097,8 @@ export default function App() {
       const patch: Partial<DirectionRow> = {
         direction_comment: nextComment,
         annotations: [...existing, finalAnn],
+        status: 'needs_fix',
       };
-      if (targetRow.status === 'unreviewed') {
-        patch.status = 'needs_fix';
-      }
       handleUpdateRow(targetRow.id, patch);
       setSelectedAnnotationId(nextId);
 
@@ -1053,6 +1152,7 @@ export default function App() {
       handleUpdateRow(targetRow.id, {
         direction_comment: nextComment,
         annotations: nextAnnotations,
+        status: 'needs_fix',
       });
     },
     [handleUpdateRow]
@@ -1169,10 +1269,8 @@ export default function App() {
       const patch: Partial<DirectionRow> = {
         direction_comment: nextComment,
         annotations: nextAnnotations,
+        status: 'needs_fix',
       };
-      if (targetRow.status === 'unreviewed') {
-        patch.status = 'needs_fix';
-      }
       handleUpdateRow(targetRow.id, patch);
       showToast(
         hasOldToken
@@ -1323,13 +1421,23 @@ export default function App() {
           setIsLocalImportOpen(false);
           return;
         }
+        if (isBulkClearOpen) {
+          setIsBulkClearOpen(false);
+          return;
+        }
         if (isShortcutHelpOpen) {
           setIsShortcutHelpOpen(false);
           return;
         }
       }
 
-      if (isLocalImportOpen || isShortcutHelpOpen || promptPreviewText || previewCapture) {
+      if (
+        isLocalImportOpen ||
+        isBulkClearOpen ||
+        isShortcutHelpOpen ||
+        promptPreviewText ||
+        previewCapture
+      ) {
         return;
       }
 
@@ -1397,6 +1505,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     isLocalImportOpen,
+    isBulkClearOpen,
     isShortcutHelpOpen,
     promptPreviewText,
     previewCapture,
@@ -1752,6 +1861,7 @@ export default function App() {
                         }
                       }}
                       onToggleExtraCsvColumns={() => setIncludeExtraCsvColumns((v) => !v)}
+                      onOpenBulkClear={() => setIsBulkClearOpen(true)}
                       onExportCsv={handleExportCsv}
                       onDownloadJson={handleDownloadJson}
                     />
@@ -1774,6 +1884,17 @@ export default function App() {
         isOpen={isLocalImportOpen}
         onClose={() => setIsLocalImportOpen(false)}
         onImportEpisode={handleImportEpisode}
+      />
+
+      {/* Bulk Clear Direction Entries Modal */}
+      <BulkClearModal
+        isOpen={isBulkClearOpen}
+        rows={rows}
+        currentFilterMode={filterMode}
+        currentTagFilter={selectedTagFilter}
+        currentSearchQuery={searchQuery}
+        onClose={() => setIsBulkClearOpen(false)}
+        onConfirmClear={handleBulkClear}
       />
 
       {/* Keyboard Shortcuts Modal */}

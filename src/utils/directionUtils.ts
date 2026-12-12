@@ -15,16 +15,65 @@ export function formatTimecode(seconds: number, withTenths = false): string {
   if (!Number.isFinite(seconds) || seconds < 0) {
     return withTenths ? '00:00.0' : '00:00';
   }
-  const totalSec = Math.floor(seconds);
-  const mins = Math.floor(totalSec / 60);
+  if (!withTenths) {
+    const totalSec = Math.floor(seconds + 1e-6);
+    const hours = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    const mm = String(mins).padStart(2, '0');
+    const ss = String(secs).padStart(2, '0');
+    return hours > 0 ? `${String(hours).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+  const totalTenths = Math.round(seconds * 10);
+  const tenths = totalTenths % 10;
+  const totalSec = Math.floor(totalTenths / 10);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
   const secs = totalSec % 60;
   const mm = String(mins).padStart(2, '0');
   const ss = String(secs).padStart(2, '0');
-  if (!withTenths) {
-    return `${mm}:${ss}`;
+  return hours > 0
+    ? `${String(hours).padStart(2, '0')}:${mm}:${ss}.${tenths}`
+    : `${mm}:${ss}.${tenths}`;
+}
+
+export function formatSrtTimecode(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return '00:00.000';
   }
-  const tenths = Math.floor((seconds - totalSec) * 10);
-  return `${mm}:${ss}.${tenths}`;
+  const totalMs = Math.round(seconds * 1000);
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  const mmm = String(ms).padStart(3, '0');
+  return hours > 0
+    ? `${String(hours).padStart(2, '0')}:${mm}:${ss}.${mmm}`
+    : `${mm}:${ss}.${mmm}`;
+}
+
+export function decodeSubtitleBytes(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length >= 2) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+      return new TextDecoder('utf-16le').decode(bytes);
+    }
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+      return new TextDecoder('utf-16be').decode(bytes);
+    }
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    try {
+      return new TextDecoder('shift_jis').decode(bytes);
+    } catch {
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+  }
 }
 
 export function formatFileSize(bytes: number): string {
@@ -34,51 +83,171 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function parseSrtTimestamp(ts: string): number {
-  const match = /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/.exec(ts.trim());
-  if (!match) return 0;
-  const hours = Number(match[1]);
-  const minutes = Number(match[2]);
-  const seconds = Number(match[3]);
-  const millis = Number(match[4].padEnd(3, '0'));
-  return hours * 3600 + minutes * 60 + seconds + millis / 1000;
+function parseSrtTimestamp(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Match 3-part HH:MM:SS[,. : ]frac (optional frac) at start, ignoring trailing WebVTT cue settings
+  const hmsMatch = /^(\d{1,3}):(\d{1,2}):(\d{1,2})(?:[.,:](\d+))?(?:\s|$)/.exec(trimmed);
+  if (hmsMatch) {
+    const hours = Number(hmsMatch[1]);
+    const minutes = Number(hmsMatch[2]);
+    const seconds = Number(hmsMatch[3]);
+    const frac = hmsMatch[4] ? Number(`0.${hmsMatch[4]}`) : 0;
+    if (minutes >= 60 || seconds >= 60) {
+      // Allow >59 only if total seconds is valid; still compute directly
+    }
+    return Math.round((hours * 3600 + minutes * 60 + seconds + frac) * 1000) / 1000;
+  }
+
+  // Match 2-part MM:SS[,.]frac (optional frac), e.g., WebVTT or shorthand SRT
+  const msMatch = /^(\d{1,3}):(\d{1,2})(?:[.,](\d+))?(?:\s|$)/.exec(trimmed);
+  if (msMatch) {
+    const minutes = Number(msMatch[1]);
+    const seconds = Number(msMatch[2]);
+    const frac = msMatch[3] ? Number(`0.${msMatch[3]}`) : 0;
+    return Math.round((minutes * 60 + seconds + frac) * 1000) / 1000;
+  }
+
+  return null;
+}
+
+function parseSrtTimeRangeLine(line: string): { startSec: number; endSec: number } | null {
+  const arrowIdx = line.indexOf('-->');
+  if (arrowIdx < 0) return null;
+  const startRaw = line.slice(0, arrowIdx).trim();
+  const endRaw = line.slice(arrowIdx + 3).trim();
+  const startSec = parseSrtTimestamp(startRaw);
+  const endSec = parseSrtTimestamp(endRaw);
+  if (startSec === null || endSec === null) return null;
+  if (endSec < startSec) return null;
+  return { startSec, endSec };
+}
+
+function cleanSubtitleText(rawText: string): string {
+  return rawText
+    .replace(/\{\\[^}]*\}/g, '') // Strip ASS/SSA positioning tags like {\an8}
+    .replace(/<\/?(?:i|b|u|font)(?:\s[^>]*)?>/gi, '') // Strip basic SRT inline HTML tags
+    .trim();
 }
 
 export function parseSrt(content: string): SrtEntry[] {
   if (!content || !content.trim()) return [];
-  const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const blocks = normalized.split(/\n{2,}/);
+  const normalized = content
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+
+  const lines = normalized.split('\n');
   const entries: SrtEntry[] = [];
 
-  for (const block of blocks) {
-    const lines = block
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length < 2) continue;
+  let currentIndex: number | null = null;
+  let currentStart: number | null = null;
+  let currentEnd: number | null = null;
+  let currentTextLines: string[] = [];
 
-    let timeLineIdx = 0;
-    let index = entries.length + 1;
-    if (/^\d+$/.test(lines[0])) {
-      index = Number(lines[0]);
-      timeLineIdx = 1;
+  const flushCurrent = () => {
+    if (currentStart === null || currentEnd === null) return;
+    // Trim leading/trailing empty lines
+    while (currentTextLines.length > 0 && currentTextLines[0].trim() === '') {
+      currentTextLines.shift();
+    }
+    while (
+      currentTextLines.length > 0 &&
+      currentTextLines[currentTextLines.length - 1].trim() === ''
+    ) {
+      currentTextLines.pop();
+    }
+    const text = cleanSubtitleText(currentTextLines.join('\n'));
+    if (text) {
+      entries.push({
+        index: currentIndex ?? entries.length + 1,
+        start_sec: currentStart,
+        end_sec: currentEnd,
+        text,
+      });
+    }
+    currentIndex = null;
+    currentStart = null;
+    currentEnd = null;
+    currentTextLines = [];
+  };
+
+  let pendingIndex: number | null = null;
+  let skippingVttBlock = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    // Skip WebVTT header / NOTE / STYLE blocks before/between cues
+    if (currentStart === null) {
+      if (i === 0 && /^WEBVTT(?:\s|$)/i.test(trimmed)) {
+        skippingVttBlock = true;
+        continue;
+      }
+      if (skippingVttBlock) {
+        if (trimmed === '') {
+          skippingVttBlock = false;
+        }
+        continue;
+      }
+      if (/^(?:NOTE|STYLE|REGION)(?:\s|$)/.test(trimmed)) {
+        skippingVttBlock = true;
+        continue;
+      }
     }
 
-    const timeLine = lines[timeLineIdx];
-    if (!timeLine || !timeLine.includes('-->')) continue;
-    const [startRaw, endRaw] = timeLine.split('-->');
-    if (!startRaw || !endRaw) continue;
+    const range = parseSrtTimeRangeLine(trimmed);
+    if (range) {
+      // If we were inside an entry without a blank separator, check if the last collected line was the next cue's index
+      let nextIdx = pendingIndex;
+      if (currentStart !== null) {
+        while (
+          currentTextLines.length > 0 &&
+          currentTextLines[currentTextLines.length - 1].trim() === ''
+        ) {
+          currentTextLines.pop();
+        }
+        if (
+          nextIdx === null &&
+          currentTextLines.length > 0 &&
+          /^\d+$/.test(currentTextLines[currentTextLines.length - 1].trim())
+        ) {
+          nextIdx = Number(currentTextLines.pop()!.trim());
+        }
+        flushCurrent();
+      }
+      currentIndex = nextIdx ?? entries.length + 1;
+      currentStart = range.startSec;
+      currentEnd = range.endSec;
+      currentTextLines = [];
+      pendingIndex = null;
+      continue;
+    }
 
-    const text = lines.slice(timeLineIdx + 1).join('\n').trim();
-    entries.push({
-      index,
-      start_sec: parseSrtTimestamp(startRaw),
-      end_sec: parseSrtTimestamp(endRaw),
-      text,
-    });
+    if (trimmed === '') {
+      if (currentStart !== null) {
+        flushCurrent();
+      }
+      pendingIndex = null;
+      continue;
+    }
+
+    if (currentStart === null) {
+      if (/^\d+$/.test(trimmed)) {
+        pendingIndex = Number(trimmed);
+      } else {
+        pendingIndex = null;
+      }
+    } else {
+      currentTextLines.push(trimmed);
+    }
   }
 
-  return entries.sort((a, b) => a.start_sec - b.start_sec);
+  flushCurrent();
+
+  return entries.sort((a, b) => a.start_sec - b.start_sec || a.index - b.index);
 }
 
 export function findActiveCueIndex(rows: DirectionRow[], timeSec: number): number {
@@ -106,17 +275,23 @@ export function findActiveCueIndex(rows: DirectionRow[], timeSec: number): numbe
   return candidate;
 }
 
-export function findSrtAtTime(entries: SrtEntry[], timeSec: number): SrtEntry | null {
-  for (const entry of entries) {
-    if (timeSec >= entry.start_sec && timeSec <= entry.end_sec) {
-      return entry;
+export function findSrtsAtTime(entries: SrtEntry[], timeSec: number): SrtEntry[] {
+  const epsilon = 1e-4;
+  return entries.filter((entry) => {
+    if (entry.end_sec <= entry.start_sec) {
+      return Math.abs(timeSec - entry.start_sec) <= epsilon;
     }
-  }
-  return null;
+    return timeSec + epsilon >= entry.start_sec && timeSec < entry.end_sec - epsilon;
+  });
+}
+
+export function findSrtAtTime(entries: SrtEntry[], timeSec: number): SrtEntry | null {
+  const active = findSrtsAtTime(entries, timeSec);
+  return active.length > 0 ? active[active.length - 1] : null;
 }
 
 export function findOverlappingSrts(entries: SrtEntry[], startSec: number, endSec: number): SrtEntry[] {
-  return entries.filter((e) => e.end_sec > startSec + 0.05 && e.start_sec < endSec - 0.05);
+  return entries.filter((e) => e.end_sec > startSec + 0.01 && e.start_sec < endSec - 0.01);
 }
 
 export interface RenderedVideoRect {
