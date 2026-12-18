@@ -19,7 +19,7 @@ import type {
   FrameCapture,
   SrtEntry,
 } from '../types/direction';
-import { CORRECTION_TAGS, STATUS_META } from '../types/direction';
+import { CORRECTION_TAGS, STATUS_META, SYMPTOM_TAG_GROUPS } from '../types/direction';
 import {
   findOverlappingSrts,
   formatAnnotationToken,
@@ -238,26 +238,53 @@ export const QuickCommentDock: React.FC<QuickCommentDockProps> = ({
           </div>
         )}
 
-        {/* Correction Tags Toggle Row */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-[#7C8598] mr-1">修正タグ</span>
-          {CORRECTION_TAGS.map((tag) => {
-            const active = row.tags.includes(tag);
-            return (
-              <button
-                key={tag}
-                type="button"
-                onClick={() => toggleTag(tag)}
-                className={`px-2.5 py-1 rounded text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
-                  active
-                    ? 'bg-blue-500/18 border-blue-400/55 text-blue-200 font-medium'
-                    : 'bg-[#151922] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2] hover:border-[#343C4F]'
-                }`}
-              >
-                {tag}
-              </button>
-            );
-          })}
+        {/* Correction Tags Toggle Rows (2-Tier: Layer 6 + Specific Symptoms 11) */}
+        <div className="flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-[#7C8598] mr-1 shrink-0">修正先</span>
+            {CORRECTION_TAGS.map((tag) => {
+              const active = row.tags.includes(tag);
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => toggleTag(tag)}
+                  className={`px-2.5 py-1 rounded text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                    active
+                      ? 'bg-blue-500/18 border-blue-400/55 text-blue-200 font-medium'
+                      : 'bg-[#151922] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2] hover:border-[#343C4F]'
+                  }`}
+                >
+                  {tag}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-[#7C8598] mr-1 shrink-0">具体症状</span>
+            {SYMPTOM_TAG_GROUPS.map((group) => (
+              <React.Fragment key={group.id}>
+                {group.tags.map((tag) => {
+                  const active = row.tags.includes(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      title={`${group.label}：${tag}`}
+                      onClick={() => toggleTag(tag)}
+                      className={`px-2 py-0.5 rounded text-[11px] transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                        active
+                          ? 'bg-amber-500/18 border-amber-400/55 text-amber-200 font-medium'
+                          : 'bg-[#121620] border-[#232938] text-[#8B94A6] hover:text-[#E6EAF2] hover:border-[#343C4F]'
+                      }`}
+                    >
+                      {tag}
+                    </button>
+                  );
+                })}
+              </React.Fragment>
+            ))}
+          </div>
         </div>
 
         {/* Stop & Comment Textarea */}

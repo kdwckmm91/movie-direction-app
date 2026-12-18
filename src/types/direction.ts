@@ -9,7 +9,46 @@ export const CORRECTION_TAGS = [
   'レイアウト',
 ] as const;
 
-export type CorrectionTag = (typeof CORRECTION_TAGS)[number] | string;
+export const SYMPTOM_TAG_GROUPS = [
+  {
+    id: 'layout',
+    label: 'レイアウト',
+    tags: ['字幕被り', 'アバター被り', '要素被り・余白', '文字小・過密'] as const,
+  },
+  {
+    id: 'sync_motion',
+    label: '同期・演出',
+    tags: ['間合い調整', '発話同期ズレ', '段階表示・フォーカス', '演出単調・地味'] as const,
+  },
+  {
+    id: 'audio_text',
+    label: '音声・文字',
+    tags: ['読み間違い・発音', 'SE・BGM音量', '誤字・表記'] as const,
+  },
+] as const;
+
+export const SYMPTOM_TAGS = SYMPTOM_TAG_GROUPS.flatMap((g) => [...g.tags]);
+
+export type CorrectionTag = (typeof CORRECTION_TAGS)[number] | (typeof SYMPTOM_TAGS)[number] | string;
+
+export type RenderProfile = 'draft' | 'final' | 'unknown';
+
+export interface RenderMeta {
+  render_profile: RenderProfile;
+  width: number;
+  height: number;
+  fps: number;
+  scale?: number;
+  composition?: string;
+  rendered_at?: string;
+  video_version?: string;
+  summary?: {
+    total_segments: number;
+    cache_hits: number;
+    rendered_segments: number;
+    elapsed_sec: number;
+  };
+}
 
 export interface FrameCapture {
   id: string;
@@ -98,6 +137,7 @@ export interface EpisodeSummary {
   needs_fix_count: number;
   ok_count: number;
   commented_count: number;
+  render_meta?: RenderMeta | null;
   // Local browser mode fields
   local_video_url?: string;
   local_sheet?: DirectionSheet;

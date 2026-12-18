@@ -17,6 +17,7 @@ import { VideoStage } from './components/VideoStage';
 import {
   exportServerCsv,
   fetchServerEpisodes,
+  fetchServerRenderMeta,
   fetchServerSheet,
   fetchServerSubtitles,
   getServerVideoUrl,
@@ -36,6 +37,7 @@ import type {
   FilterMode,
   FrameCapture,
   OrientationOverride,
+  RenderMeta,
   SaveState,
   SrtEntry,
   VideoOrientation,
@@ -253,6 +255,10 @@ export default function App() {
   const [orientationOverride, setOrientationOverride] = useState<OrientationOverride>('auto');
   const [showShortsGuide, setShowShortsGuide] = useState(false);
   const lastLoadedVideoUrlRef = useRef<string>('');
+  const [activeRenderMeta, setActiveRenderMeta] = useState<RenderMeta | null>(null);
+  const [videoReloadNonce, setVideoReloadNonce] = useState(0);
+  const [isReloadingVideo, setIsReloadingVideo] = useState(false);
+  const pendingSeekRestoreRef = useRef<{ time: number; wasPlaying: boolean } | null>(null);
 
   const effectiveOrientation: VideoOrientation =
     orientationOverride === 'auto' ? detectedOrientation : orientationOverride;
@@ -402,13 +408,63 @@ export default function App() {
     );
   }, [episodes, selectedEpisode]);
 
+  // Sync activeRenderMeta when episode changes & enforce 1080p coordinate base on Draft videos (Phase 3)
+  useEffect(() => {
+    const meta = selectedEpisode?.render_meta ?? null;
+    setActiveRenderMeta(meta);
+    if (meta?.render_profile === 'draft') {
+      setCoordBaseMode('1080p');
+    }
+  }, [selectedEpisode]);
+
   const activeVideoUrl = useMemo(() => {
     if (!selectedEpisode || !selectedEpisode.has_video) return '';
     if (selectedEpisode.source === 'local') {
       return selectedEpisode.local_video_url ?? '';
     }
-    return getServerVideoUrl(selectedEpisode.channel, selectedEpisode.episode_id);
-  }, [selectedEpisode]);
+    const ver = activeRenderMeta?.video_version
+      ? `${activeRenderMeta.video_version}${videoReloadNonce > 0 ? `_${videoReloadNonce}` : ''}`
+      : videoReloadNonce > 0
+        ? `r${videoReloadNonce}`
+        : undefined;
+    return getServerVideoUrl(selectedEpisode.channel, selectedEpisode.episode_id, ver);
+  }, [selectedEpisode, activeRenderMeta?.video_version, videoReloadNonce]);
+
+  const handleReloadVideoInPlace = useCallback(async () => {
+    if (!selectedEpisode || selectedEpisode.source !== 'server' || !selectedEpisode.has_video) return;
+    const vid = videoRef.current;
+    const savedTime = vid && Number.isFinite(vid.currentTime) ? vid.currentTime : currentTime;
+    const wasPlaying = Boolean(vid && !vid.paused);
+    pendingSeekRestoreRef.current = { time: savedTime, wasPlaying };
+    setIsReloadingVideo(true);
+    try {
+      const res = await fetchServerRenderMeta(selectedEpisode.channel, selectedEpisode.episode_id);
+      const nextMeta = res.render_meta ?? null;
+      setActiveRenderMeta(nextMeta);
+      if (nextMeta?.render_profile === 'draft') {
+        setCoordBaseMode('1080p');
+      }
+      setEpisodes((prev) =>
+        prev.map((ep) =>
+          ep.source === 'server' &&
+          ep.channel === selectedEpisode.channel &&
+          ep.episode_id === selectedEpisode.episode_id
+            ? { ...ep, render_meta: nextMeta }
+            : ep
+        )
+      );
+      setVideoReloadNonce((n) => n + 1);
+      showToast(
+        `動画を再読込しました（${formatTimecode(savedTime)} 位置を維持）`,
+        'success'
+      );
+    } catch {
+      setVideoReloadNonce((n) => n + 1);
+      showToast('動画を再読込しました（再生位置を維持）', 'info');
+    } finally {
+      setIsReloadingVideo(false);
+    }
+  }, [selectedEpisode, currentTime, showToast]);
 
   const compareVideoUrl = useMemo(() => {
     if (customCompareUrl) return customCompareUrl;
@@ -1630,10 +1686,17 @@ export default function App() {
                 episodes.map((ep) => {
                   const key = episodeKey(ep);
                   const prefix = ep.source === 'local' ? '[ローカル] ' : `${ep.channel} / `;
+                  const profileTag =
+                    ep.render_meta?.render_profile === 'draft'
+                      ? ` [DRAFT ${ep.render_meta.height || 720}p]`
+                      : ep.render_meta?.render_profile === 'final'
+                        ? ` [FINAL ${ep.render_meta.height || 1080}p]`
+                        : '';
                   return (
                     <option key={key} value={key} className="bg-[#13161C]">
                       {prefix}
                       {ep.episode_id}
+                      {profileTag}
                     </option>
                   );
                 })
@@ -1648,6 +1711,36 @@ export default function App() {
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoadingEpisodes ? 'animate-spin' : ''}`} />
             </button>
+
+            {activeRenderMeta?.render_profile === 'draft' && (
+              <span
+                title="ドラフト（検収用）動画です。YouTube 納品前に --final で 1080p / 60fps 本番書き出しを行ってください（座標は 1080p 基準に正規化されます）"
+                className="h-6 px-2 rounded-full bg-amber-500/18 border border-amber-400/55 text-amber-200 text-[11px] font-semibold font-mono inline-flex items-center whitespace-nowrap shrink-0"
+              >
+                DRAFT {activeRenderMeta.height || 720}p / {activeRenderMeta.fps || 30}fps（検収用）
+              </span>
+            )}
+            {activeRenderMeta?.render_profile === 'final' && (
+              <span
+                title="本番フルレンダー済み動画（YouTube 納品可）"
+                className="h-6 px-2 rounded-full bg-emerald-500/18 border border-emerald-400/55 text-emerald-200 text-[11px] font-semibold font-mono inline-flex items-center whitespace-nowrap shrink-0"
+              >
+                FINAL {activeRenderMeta.height || 1080}p / {activeRenderMeta.fps || 60}fps（納品可）
+              </span>
+            )}
+
+            {selectedEpisode?.source === 'server' && selectedEpisode.has_video && (
+              <button
+                type="button"
+                onClick={handleReloadVideoInPlace}
+                disabled={isReloadingVideo}
+                title="現在の再生位置を保ったまま final.mp4 と render_meta.json を再読込"
+                className="h-7 px-2.5 rounded-md bg-[#161A23] hover:bg-[#1E2432] border border-[#2A3140] text-[11px] font-medium text-[#CBD5E1] hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45"
+              >
+                <RefreshCw className={`w-3 h-3 ${isReloadingVideo ? 'animate-spin' : ''}`} />
+                <span>動画を再読込</span>
+              </button>
+            )}
           </div>
 
           <button
@@ -1841,6 +1934,16 @@ export default function App() {
                     if (vw > 0 && vh > 0) {
                       lastLoadedVideoUrlRef.current = activeVideoUrl;
                       setDetectedOrientation(detectVideoOrientation(vw, vh));
+                    }
+                    const restore = pendingSeekRestoreRef.current;
+                    if (restore && videoRef.current) {
+                      pendingSeekRestoreRef.current = null;
+                      const clamped = dur > 0 ? Math.min(Math.max(0, restore.time), Math.max(0, dur - 0.05)) : Math.max(0, restore.time);
+                      videoRef.current.currentTime = clamped;
+                      setCurrentTime(clamped);
+                      if (restore.wasPlaying) {
+                        videoRef.current.play().catch(() => {});
+                      }
                     }
                   }}
                   onVideoTimeUpdate={(t) => {

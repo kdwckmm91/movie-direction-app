@@ -84,6 +84,61 @@ interface DirectionSheetRecord {
   rows: DirectionRowRecord[];
 }
 
+interface RenderMetaRecord {
+  render_profile: 'draft' | 'final' | 'unknown';
+  width: number;
+  height: number;
+  fps: number;
+  scale?: number;
+  composition?: string;
+  rendered_at?: string;
+  video_version?: string;
+  summary?: {
+    total_segments: number;
+    cache_hits: number;
+    rendered_segments: number;
+    elapsed_sec: number;
+  };
+}
+
+async function readRenderMeta(outputDir: string): Promise<RenderMetaRecord | null> {
+  const metaPath = resolveSafeFile(outputDir, 'render_meta.json');
+  if (!metaPath) return null;
+  try {
+    const raw = await fsp.readFile(metaPath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const rawProfile = String(parsed.render_profile ?? '').trim().toLowerCase();
+    const render_profile: 'draft' | 'final' | 'unknown' =
+      rawProfile === 'draft' ? 'draft' : rawProfile === 'final' ? 'final' : 'unknown';
+    const width = Number(parsed.width) || 0;
+    const height = Number(parsed.height) || 0;
+    const fps = Number(parsed.fps) || 0;
+    const out: RenderMetaRecord = {
+      render_profile,
+      width,
+      height,
+      fps,
+    };
+    if (typeof parsed.scale === 'number') out.scale = parsed.scale;
+    if (typeof parsed.composition === 'string') out.composition = parsed.composition;
+    if (typeof parsed.rendered_at === 'string') out.rendered_at = parsed.rendered_at;
+    if (typeof parsed.video_version === 'string') out.video_version = parsed.video_version;
+    if (parsed.summary && typeof parsed.summary === 'object') {
+      const s = parsed.summary as Record<string, unknown>;
+      out.summary = {
+        total_segments: Number(s.total_segments) || 0,
+        cache_hits: Number(s.cache_hits) || 0,
+        rendered_segments: Number(s.rendered_segments) || 0,
+        elapsed_sec: Number(s.elapsed_sec) || 0,
+      };
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 function resolveEpisodeOutputDir(channel: string, episodeId: string): string | null {
   if (!SAFE_SEGMENT_RE.test(channel) || !SAFE_SEGMENT_RE.test(episodeId)) {
     return null;
@@ -463,6 +518,7 @@ async function scanEpisodes() {
     needs_fix_count: number;
     ok_count: number;
     commented_count: number;
+    render_meta: RenderMetaRecord | null;
   }> = [];
 
   try {
@@ -528,6 +584,7 @@ async function scanEpisodes() {
         }
 
         const hasSrt = Boolean(await findSubtitleFile(outputDir));
+        const renderMeta = await readRenderMeta(outputDir);
 
         if (hasVideo || hasSheet) {
           results.push({
@@ -544,6 +601,7 @@ async function scanEpisodes() {
             needs_fix_count: needsFixCount,
             ok_count: okCount,
             commented_count: commentedCount,
+            render_meta: renderMeta,
           });
         }
       }
@@ -728,6 +786,22 @@ async function startServer() {
     } catch {
       res.json({ available: false, content: '' });
     }
+  });
+
+  // Read render_meta.json (Draft/Final profile, resolution, fps, video_version)
+  app.get('/api/episodes/:channel/:episodeId/render-meta', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const outputDir = resolveEpisodeOutputDir(channel, episodeId);
+    if (!outputDir) {
+      res.status(400).json({ error: '不正なチャンネルまたはエピソードIDです。' });
+      return;
+    }
+    const renderMeta = await readRenderMeta(outputDir);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      available: Boolean(renderMeta),
+      render_meta: renderMeta,
+    });
   });
 
   // F-02: HTTP 206 Partial Content Range streaming for final.mp4

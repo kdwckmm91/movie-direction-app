@@ -1,4 +1,4 @@
-import type { DirectionSheet, EpisodeSummary } from '../types/direction';
+import type { DirectionSheet, EpisodeSummary, RenderMeta } from '../types/direction';
 
 const LOCAL_DRAFT_PREFIX = 'cutcue_local_draft__';
 
@@ -80,8 +80,30 @@ export async function fetchServerSubtitles(
   return res.json();
 }
 
-export function getServerVideoUrl(channel: string, episodeId: string): string {
-  return `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/video`;
+export async function fetchServerRenderMeta(
+  channel: string,
+  episodeId: string
+): Promise<{ available: boolean; render_meta: RenderMeta | null }> {
+  const res = await fetch(
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/render-meta`,
+    { cache: 'no-store' }
+  );
+  if (!res.ok) {
+    return { available: false, render_meta: null };
+  }
+  return res.json();
+}
+
+export function getServerVideoUrl(
+  channel: string,
+  episodeId: string,
+  videoVersion?: string
+): string {
+  const base = `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/video`;
+  if (videoVersion && videoVersion.trim()) {
+    return `${base}?v=${encodeURIComponent(videoVersion.trim())}`;
+  }
+  return base;
 }
 
 export function saveLocalSheetDraft(episodeKey: string, sheet: DirectionSheet): void {
