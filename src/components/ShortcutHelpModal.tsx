@@ -8,6 +8,7 @@ interface ShortcutHelpModalProps {
 
 const SHORTCUTS: Array<[string, string]> = [
   ['Space', '再生 / 一時停止（停止時に現在 Cue を選択）'],
+  ['L', '現在ビートの単体ループ再生（A-B ループ）ON / OFF 切替'],
   ['C', '再生を一時停止し、現在 Cue のコメント欄へフォーカス'],
   ['P', '座標・図形取得モード（Pick Mode）ON / OFF 切替'],
   ['G', 'YouTube Shorts セーフエリアガイド表示切替（縦型モード時）'],

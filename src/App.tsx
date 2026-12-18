@@ -199,6 +199,11 @@ export default function App() {
   const [volume, setVolume] = useState(0.8);
   const [isMuted, setIsMuted] = useState(false);
   const [activeRowIndex, setActiveRowIndex] = useState(0);
+  const [isBeatLoopEnabled, setIsBeatLoopEnabled] = useState(false);
+  const activeRowIndexRef = useRef(0);
+  activeRowIndexRef.current = activeRowIndex;
+  const isBeatLoopEnabledRef = useRef(false);
+  isBeatLoopEnabledRef.current = isBeatLoopEnabled;
 
   // Phase 2 Review Features
   const [showSrtOverlay, setShowSrtOverlay] = useState(false);
@@ -535,7 +540,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedEpKey, episodeReloadNonce]);
 
-  // High-frequency playback synchronization (F-03)
+  // High-frequency playback synchronization (F-03) + Beat A-B Loop
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -543,13 +548,32 @@ export default function App() {
     const tick = () => {
       const vid = videoRef.current;
       if (vid) {
-        const t = vid.currentTime;
-        setCurrentTime(t);
+        let t = vid.currentTime;
         const rows = latestSheetRef.current?.rows;
-        if (rows && rows.length > 0) {
-          const idx = findActiveCueIndex(rows, t);
-          if (idx >= 0) {
-            setActiveRowIndex((prev) => (prev === idx ? prev : idx));
+
+        if (isBeatLoopEnabledRef.current && rows && rows.length > 0) {
+          const loopIdx = activeRowIndexRef.current;
+          const loopRow = loopIdx >= 0 && loopIdx < rows.length ? rows[loopIdx] : null;
+          if (loopRow && loopRow.end_sec > loopRow.start_sec + 0.05) {
+            const vidDur =
+              Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : loopRow.end_sec;
+            const loopEnd = Math.min(loopRow.end_sec, vidDur) - 0.04;
+            if (t >= Math.max(loopRow.start_sec + 0.02, loopEnd) || t < loopRow.start_sec - 0.05) {
+              vid.currentTime = loopRow.start_sec;
+              if (compareVideoRef.current && compareMode !== 'off') {
+                compareVideoRef.current.currentTime = loopRow.start_sec;
+              }
+              t = loopRow.start_sec;
+            }
+          }
+          setCurrentTime(t);
+        } else {
+          setCurrentTime(t);
+          if (rows && rows.length > 0) {
+            const idx = findActiveCueIndex(rows, t);
+            if (idx >= 0) {
+              setActiveRowIndex((prev) => (prev === idx ? prev : idx));
+            }
           }
         }
       }
@@ -558,7 +582,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying]);
+  }, [isPlaying, compareMode]);
 
   // Sync playback rate & volume to HTMLVideoElement
   useEffect(() => {
@@ -641,6 +665,7 @@ export default function App() {
       saveTimerRef.current = null;
       persistSheetNow(latestSheetRef.current, selectedEpisode);
     }
+    setIsBeatLoopEnabled(false);
     setSelectedEpKey(nextKey);
   };
 
@@ -782,12 +807,23 @@ export default function App() {
     const vid = videoRef.current;
     if (!vid || !activeVideoUrl) return;
     if (vid.paused) {
+      if (isBeatLoopEnabledRef.current) {
+        const rows = latestSheetRef.current?.rows;
+        const loopRow = rows?.[activeRowIndexRef.current];
+        if (loopRow && (vid.currentTime < loopRow.start_sec || vid.currentTime >= loopRow.end_sec - 0.04)) {
+          vid.currentTime = loopRow.start_sec;
+          if (compareVideoRef.current && compareMode !== 'off') {
+            compareVideoRef.current.currentTime = loopRow.start_sec;
+          }
+          setCurrentTime(loopRow.start_sec);
+        }
+      }
       vid.play().catch(() => {});
     } else {
       vid.pause();
       // F-04: Stop & Comment — lock active cue and focus comment textarea immediately
       const rows = latestSheetRef.current?.rows;
-      if (rows && rows.length > 0) {
+      if (rows && rows.length > 0 && !isBeatLoopEnabledRef.current) {
         const idx = findActiveCueIndex(rows, vid.currentTime);
         if (idx >= 0) setActiveRowIndex(idx);
       }
@@ -795,7 +831,37 @@ export default function App() {
         commentInputRef.current?.focus();
       });
     }
-  }, [activeVideoUrl]);
+  }, [activeVideoUrl, compareMode]);
+
+  const handleToggleBeatLoop = useCallback(() => {
+    const rows = latestSheetRef.current?.rows;
+    if (!rows || rows.length === 0) {
+      showToast('ループ対象のビートがありません', 'warning');
+      return;
+    }
+    setIsBeatLoopEnabled((prev) => {
+      const next = !prev;
+      const idx = Math.min(rows.length - 1, Math.max(0, activeRowIndexRef.current));
+      const targetRow = rows[idx];
+      if (next && targetRow) {
+        const vid = videoRef.current;
+        if (vid && (vid.currentTime < targetRow.start_sec || vid.currentTime >= targetRow.end_sec - 0.04)) {
+          vid.currentTime = targetRow.start_sec;
+          if (compareVideoRef.current && compareMode !== 'off') {
+            compareVideoRef.current.currentTime = targetRow.start_sec;
+          }
+          setCurrentTime(targetRow.start_sec);
+        }
+        showToast(
+          `ビートループ ON（${targetRow.beat_id}#${targetRow.cue_index} / ${targetRow.time_label}）`,
+          'info'
+        );
+      } else {
+        showToast('ビートループ OFF', 'info');
+      }
+      return next;
+    });
+  }, [compareMode, showToast]);
 
   const handlePauseAndFocusComment = useCallback(() => {
     const vid = videoRef.current;
@@ -1469,6 +1535,9 @@ export default function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
+      } else if (e.key === 'l' || e.key === 'L') {
+        e.preventDefault();
+        handleToggleBeatLoop();
       } else if (e.key === 'c' || e.key === 'C') {
         e.preventDefault();
         handlePauseAndFocusComment();
@@ -1511,6 +1580,7 @@ export default function App() {
     previewCapture,
     effectiveOrientation,
     handleTogglePlay,
+    handleToggleBeatLoop,
     handlePauseAndFocusComment,
     handleTogglePickMode,
     handleUndoAnnotation,
@@ -1704,6 +1774,7 @@ export default function App() {
                   currentTime={currentTime}
                   duration={duration}
                   isPlaying={isPlaying}
+                  isBeatLoopEnabled={isBeatLoopEnabled}
                   playbackRate={playbackRate}
                   volume={volume}
                   isMuted={isMuted}
@@ -1745,6 +1816,7 @@ export default function App() {
                   onResetVideoHeight={handleResetVideoHeight}
                   onToggleExpandVideo={handleToggleExpandVideo}
                   onTogglePlay={handleTogglePlay}
+                  onToggleBeatLoop={handleToggleBeatLoop}
                   onSeek={handleSeek}
                   onSkip={handleSkip}
                   onChangePlaybackRate={setPlaybackRate}

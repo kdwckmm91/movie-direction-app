@@ -15,6 +15,7 @@ import {
   MousePointerClick,
   Pause,
   Play,
+  Repeat,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
@@ -59,6 +60,7 @@ interface VideoStageProps {
   currentTime: number;
   duration: number;
   isPlaying: boolean;
+  isBeatLoopEnabled: boolean;
   playbackRate: number;
   volume: number;
   isMuted: boolean;
@@ -98,6 +100,7 @@ interface VideoStageProps {
   onResetVideoHeight: () => void;
   onToggleExpandVideo: () => void;
   onTogglePlay: () => void;
+  onToggleBeatLoop: () => void;
   onSeek: (timeSec: number) => void;
   onSkip: (deltaSec: number) => void;
   onChangePlaybackRate: (rate: number) => void;
@@ -124,6 +127,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   currentTime,
   duration,
   isPlaying,
+  isBeatLoopEnabled,
   playbackRate,
   volume,
   isMuted,
@@ -163,6 +167,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   onResetVideoHeight,
   onToggleExpandVideo,
   onTogglePlay,
+  onToggleBeatLoop,
   onSeek,
   onSkip,
   onChangePlaybackRate,
@@ -779,6 +784,18 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               className="absolute top-0 bottom-0 left-0 bg-blue-500 rounded-l-sm pointer-events-none"
             />
 
+            {/* Active Beat A-B Loop Range Highlight */}
+            {isBeatLoopEnabled && activeRow && activeRow.end_sec > activeRow.start_sec && (
+              <div
+                style={{
+                  left: `${(activeRow.start_sec / effectiveDuration) * 100}%`,
+                  width: `${Math.max(0.6, ((activeRow.end_sec - activeRow.start_sec) / effectiveDuration) * 100)}%`,
+                }}
+                title={`ループ範囲: ${activeRow.beat_id}#${activeRow.cue_index} (${activeRow.time_label})`}
+                className="absolute -top-0.5 -bottom-0.5 rounded-[2px] border-x-2 border-y border-emerald-400 bg-emerald-400/20 pointer-events-none z-10"
+              />
+            )}
+
             {/* Playhead Handle */}
             <div
               style={{ left: `${progressPercent}%` }}
@@ -833,6 +850,25 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               className="h-8 px-2 rounded-md text-xs font-mono tabular-nums text-[#CBD5E1] hover:text-white hover:bg-[#1E2430] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               +5s
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleBeatLoop}
+              disabled={!activeRow}
+              title={
+                activeRow
+                  ? `現在ビート（${activeRow.beat_id}#${activeRow.cue_index}）の単体ループ再生 ON/OFF (L)`
+                  : '現在ビートの単体ループ再生 ON/OFF (L)'
+              }
+              className={`h-8 px-2 rounded-md text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                isBeatLoopEnabled
+                  ? 'bg-emerald-500/18 border-emerald-400/55 text-emerald-300'
+                  : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
+              }`}
+            >
+              <Repeat className="w-3.5 h-3.5" />
+              <span>ループ</span>
             </button>
 
             <div className="h-4 w-px bg-[#252A36] mx-1" />
