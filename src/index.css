@@ -45,10 +45,16 @@
   font-variant-numeric: tabular-nums;
 }
 
+.remotion-player-sandbox {
+  color: initial;
+  letter-spacing: normal;
+  font-family: initial;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  *:not(.remotion-player-sandbox):not(.remotion-player-sandbox *),
+  *:not(.remotion-player-sandbox):not(.remotion-player-sandbox *)::before,
+  *:not(.remotion-player-sandbox):not(.remotion-player-sandbox *)::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

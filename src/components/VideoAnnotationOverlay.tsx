@@ -19,6 +19,8 @@ import {
 interface VideoAnnotationOverlayProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   videoUrl: string;
+  liveContainerRef?: React.RefObject<HTMLDivElement | null>;
+  liveResolution?: { width: number; height: number } | null;
   videoHeightVh: number;
   orientation: VideoOrientation;
   compareMode: CompareLayoutMode;
@@ -142,6 +144,8 @@ const RECT_HANDLE_POSITIONS: Array<{
 export const VideoAnnotationOverlay: React.FC<VideoAnnotationOverlayProps> = ({
   videoRef,
   videoUrl,
+  liveContainerRef,
+  liveResolution,
   videoHeightVh,
   orientation,
   compareMode,
@@ -175,6 +179,31 @@ export const VideoAnnotationOverlay: React.FC<VideoAnnotationOverlayProps> = ({
   const [hoveredAnnId, setHoveredAnnId] = useState<string | null>(null);
 
   const measureVideo = useCallback(() => {
+    if (liveContainerRef?.current && liveResolution && liveResolution.width > 0 && liveResolution.height > 0) {
+      const box = liveContainerRef.current.getBoundingClientRect();
+      if (box.width > 0 && box.height > 0) {
+        const aspect = liveResolution.width / liveResolution.height;
+        let w = box.width;
+        let h = w / aspect;
+        if (h > box.height) {
+          h = box.height;
+          w = h * aspect;
+        }
+        const next: RenderedVideoRect = {
+          left: box.left + (box.width - w) / 2,
+          top: box.top + (box.height - h) / 2,
+          offsetX: (box.width - w) / 2,
+          offsetY: (box.height - h) / 2,
+          width: w,
+          height: h,
+          nativeWidth: liveResolution.width,
+          nativeHeight: liveResolution.height,
+        };
+        setRenderedRect(next);
+        onNativeResolutionChange?.({ width: liveResolution.width, height: liveResolution.height });
+        return;
+      }
+    }
     const vid = videoRef.current;
     if (!vid) {
       setRenderedRect(null);
@@ -185,30 +214,38 @@ export const VideoAnnotationOverlay: React.FC<VideoAnnotationOverlayProps> = ({
     if (next && onNativeResolutionChange) {
       onNativeResolutionChange({ width: next.nativeWidth, height: next.nativeHeight });
     }
-  }, [videoRef, onNativeResolutionChange]);
+  }, [videoRef, liveContainerRef, liveResolution, onNativeResolutionChange]);
 
   useEffect(() => {
     const vid = videoRef.current;
-    if (!vid) return;
+    const liveEl = liveContainerRef?.current;
+    if (!vid && !liveEl) return;
 
     measureVideo();
     const rafId = requestAnimationFrame(() => measureVideo());
     const ro = new ResizeObserver(() => measureVideo());
-    ro.observe(vid);
-    if (vid.parentElement) ro.observe(vid.parentElement);
-
-    vid.addEventListener('loadedmetadata', measureVideo);
-    vid.addEventListener('resize', measureVideo);
+    if (vid) {
+      ro.observe(vid);
+      if (vid.parentElement) ro.observe(vid.parentElement);
+      vid.addEventListener('loadedmetadata', measureVideo);
+      vid.addEventListener('resize', measureVideo);
+    }
+    if (liveEl) {
+      ro.observe(liveEl);
+      if (liveEl.parentElement) ro.observe(liveEl.parentElement);
+    }
     window.addEventListener('resize', measureVideo);
 
     return () => {
       cancelAnimationFrame(rafId);
       ro.disconnect();
-      vid.removeEventListener('loadedmetadata', measureVideo);
-      vid.removeEventListener('resize', measureVideo);
+      if (vid) {
+        vid.removeEventListener('loadedmetadata', measureVideo);
+        vid.removeEventListener('resize', measureVideo);
+      }
       window.removeEventListener('resize', measureVideo);
     };
-  }, [videoRef, videoUrl, videoHeightVh, orientation, compareMode, measureVideo]);
+  }, [videoRef, liveContainerRef, liveResolution, videoUrl, videoHeightVh, orientation, compareMode, measureVideo]);
 
   // Reset in-progress draft when disabling pick mode or switching tool
   useEffect(() => {

@@ -130,6 +130,7 @@ export interface EpisodeSummary {
   has_video: boolean;
   has_sheet: boolean;
   has_srt: boolean;
+  has_remotion_props?: boolean;
   video_size_bytes: number;
   duration_sec: number;
   updated_at: string;
@@ -154,6 +155,8 @@ export interface SrtEntry {
 export type FilterMode = 'all' | 'needs_fix' | 'commented' | 'unreviewed';
 
 export type CompareLayoutMode = 'off' | 'ab' | 'split' | 'side_by_side';
+
+export type StageMode = 'mp4' | 'live';
 
 export type SaveState = 'saved' | 'dirty' | 'saving' | 'error';
 

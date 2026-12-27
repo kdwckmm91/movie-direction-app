@@ -17,8 +17,8 @@
     "allowJs": true,
     "jsx": "react-jsx",
     "paths": {
-      "@/*": [
-        "./*"
+      "@app/*": [
+        "./src/*"
       ]
     },
     "allowImportingTsExtensions": true,

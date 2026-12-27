@@ -13,10 +13,15 @@ import { CueSheetPane } from './components/CueSheetPane';
 import { LocalImportModal } from './components/LocalImportModal';
 import { QuickCommentDock } from './components/QuickCommentDock';
 import { ShortcutHelpModal } from './components/ShortcutHelpModal';
+import {
+  type LiveBeatRange,
+  type LiveRemotionStageHandle,
+} from './components/LiveRemotionStage';
 import { VideoStage } from './components/VideoStage';
 import {
   exportServerCsv,
   fetchServerEpisodes,
+  fetchServerRemotionProps,
   fetchServerRenderMeta,
   fetchServerSheet,
   fetchServerSubtitles,
@@ -40,8 +45,10 @@ import type {
   RenderMeta,
   SaveState,
   SrtEntry,
+  StageMode,
   VideoOrientation,
 } from './types/direction';
+import type { EpisodeManifest } from '@remotion-studio/types';
 import {
   buildAiPromptMarkdown,
   buildDirectionCsv,
@@ -259,6 +266,18 @@ export default function App() {
   const [videoReloadNonce, setVideoReloadNonce] = useState(0);
   const [isReloadingVideo, setIsReloadingVideo] = useState(false);
   const pendingSeekRestoreRef = useRef<{ time: number; wasPlaying: boolean } | null>(null);
+
+  // Live Remotion Player state (docs/19 direct integration)
+  const [stageMode, setStageMode] = useState<StageMode>('mp4');
+  const stageModeRef = useRef<StageMode>('mp4');
+  stageModeRef.current = stageMode;
+  const liveStageRef = useRef<LiveRemotionStageHandle | null>(null);
+  const [liveManifest, setLiveManifest] = useState<EpisodeManifest | null>(null);
+  const [liveComposition, setLiveComposition] = useState<string>('ExplainerVideo');
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveInitialTimeSec, setLiveInitialTimeSec] = useState(0);
+  const [liveBeatSoloEnabled, setLiveBeatSoloEnabled] = useState(false);
 
   const effectiveOrientation: VideoOrientation =
     orientationOverride === 'auto' ? detectedOrientation : orientationOverride;
@@ -722,8 +741,115 @@ export default function App() {
       persistSheetNow(latestSheetRef.current, selectedEpisode);
     }
     setIsBeatLoopEnabled(false);
+    setLiveBeatSoloEnabled(false);
+    setLiveManifest(null);
+    setLiveError(null);
+    setStageMode('mp4');
     setSelectedEpKey(nextKey);
   };
+
+  const loadLivePropsForEpisode = useCallback(
+    async (ep: EpisodeSummary, preserveSec?: number) => {
+      if (ep.source !== 'server') {
+        setLiveError('ローカル動画では Live モードを利用できません。');
+        return;
+      }
+      setLiveLoading(true);
+      setLiveError(null);
+      if (typeof preserveSec === 'number' && Number.isFinite(preserveSec)) {
+        setLiveInitialTimeSec(Math.max(0, preserveSec));
+      }
+      try {
+        const res = await fetchServerRemotionProps(ep.channel, ep.episode_id);
+        if (!res.available || !res.manifest) {
+          setLiveManifest(null);
+          setLiveError('remotion_props.json が見つかりません（prepare_remotion.py を実行してください）');
+          return;
+        }
+        setLiveComposition(res.composition || 'ExplainerVideo');
+        setLiveManifest(res.manifest);
+        if ((res.manifest.lines?.length ?? 0) >= 100) {
+          showToast('長尺エピソードを Live で読込しました（重い場合は Solo モードを推奨）', 'info');
+        }
+      } catch (err) {
+        setLiveManifest(null);
+        setLiveError(`remotion_props の取得に失敗しました: ${String(err)}`);
+      } finally {
+        setLiveLoading(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleChangeStageMode = useCallback(
+    (nextMode: StageMode) => {
+      if (nextMode === stageModeRef.current) return;
+      if (nextMode === 'live') {
+        if (!selectedEpisode || selectedEpisode.source !== 'server' || !selectedEpisode.has_remotion_props) {
+          showToast('このエピソードには remotion_props.json がありません', 'warning');
+          return;
+        }
+        const vid = videoRef.current;
+        if (vid && !vid.paused) vid.pause();
+        if (compareVideoRef.current && !compareVideoRef.current.paused) compareVideoRef.current.pause();
+        const curSec = vid && Number.isFinite(vid.currentTime) ? vid.currentTime : currentTime;
+        if (compareMode !== 'off') {
+          setCompareMode('off');
+          setAbShowingCompare(false);
+          showToast('Live モード切替のため比較モードを OFF にしました', 'info');
+        }
+        setIsPlaying(false);
+        setLiveInitialTimeSec(curSec);
+        setStageMode('live');
+        if (!liveManifest || liveManifest.episodeId !== selectedEpisode.episode_id) {
+          void loadLivePropsForEpisode(selectedEpisode, curSec);
+        } else {
+          requestAnimationFrame(() => liveStageRef.current?.seekToSec(curSec));
+        }
+      } else {
+        const curSec = liveStageRef.current?.getCurrentTime() ?? currentTime;
+        liveStageRef.current?.pause();
+        setIsPlaying(false);
+        pendingSeekRestoreRef.current = { time: curSec, wasPlaying: false };
+        setCurrentTime(curSec);
+        setStageMode('mp4');
+        requestAnimationFrame(() => {
+          const vid = videoRef.current;
+          if (vid && Number.isFinite(vid.duration) && vid.duration > 0) {
+            vid.currentTime = Math.min(Math.max(0, curSec), Math.max(0, vid.duration - 0.05));
+            pendingSeekRestoreRef.current = null;
+          }
+        });
+      }
+    },
+    [selectedEpisode, currentTime, compareMode, liveManifest, loadLivePropsForEpisode, showToast]
+  );
+
+  const handleReloadLiveProps = useCallback(() => {
+    if (!selectedEpisode) return;
+    const curSec = liveStageRef.current?.getCurrentTime() ?? currentTime;
+    void loadLivePropsForEpisode(selectedEpisode, curSec);
+  }, [selectedEpisode, currentTime, loadLivePropsForEpisode]);
+
+  const liveLoopRange: LiveBeatRange | null = useMemo(() => {
+    if (!liveManifest) return null;
+    const fps = Math.max(1, Number(liveManifest.fps) || 30);
+    const activeRow = sheet?.rows?.[activeRowIndex];
+    if (!activeRow) return null;
+    if (liveBeatSoloEnabled) {
+      const beat = liveManifest.beats?.find((b) => b.beatId === activeRow.beat_id);
+      if (beat && beat.endFrame > beat.startFrame) {
+        return { startFrame: beat.startFrame, endFrame: beat.endFrame };
+      }
+    }
+    if (isBeatLoopEnabled && activeRow.end_sec > activeRow.start_sec) {
+      return {
+        startFrame: Math.max(0, Math.round(activeRow.start_sec * fps)),
+        endFrame: Math.max(1, Math.round(activeRow.end_sec * fps)),
+      };
+    }
+    return null;
+  }, [liveManifest, sheet?.rows, activeRowIndex, liveBeatSoloEnabled, isBeatLoopEnabled]);
 
   const handleUpdateRow = useCallback(
     (rowId: string, patch: Partial<DirectionRow>) => {
@@ -840,6 +966,18 @@ export default function App() {
 
   const handleSeek = useCallback(
     (timeSec: number) => {
+      if (stageModeRef.current === 'live') {
+        const liveMax = liveManifest ? Math.max(1, liveManifest.totalFrames) / Math.max(1, liveManifest.fps || 30) : duration || 60;
+        const clamped = Math.min(Math.max(0, timeSec), liveMax);
+        liveStageRef.current?.seekToSec(clamped);
+        setCurrentTime(clamped);
+        const rows = latestSheetRef.current?.rows;
+        if (rows && rows.length > 0) {
+          const idx = findActiveCueIndex(rows, clamped);
+          if (idx >= 0) setActiveRowIndex(idx);
+        }
+        return;
+      }
       const vid = videoRef.current;
       const maxDur = vid && Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : duration || 60;
       const clamped = Math.min(Math.max(0, timeSec), maxDur);
@@ -856,10 +994,36 @@ export default function App() {
         if (idx >= 0) setActiveRowIndex(idx);
       }
     },
-    [duration, compareMode]
+    [duration, compareMode, liveManifest]
   );
 
   const handleTogglePlay = useCallback(() => {
+    if (stageModeRef.current === 'live') {
+      const live = liveStageRef.current;
+      if (!live) return;
+      if (!live.isPlaying()) {
+        if (isBeatLoopEnabledRef.current) {
+          const rows = latestSheetRef.current?.rows;
+          const loopRow = rows?.[activeRowIndexRef.current];
+          const cur = live.getCurrentTime();
+          if (loopRow && (cur < loopRow.start_sec || cur >= loopRow.end_sec - 0.04)) {
+            live.seekToSec(loopRow.start_sec);
+          }
+        }
+        live.play();
+      } else {
+        live.pause();
+        const rows = latestSheetRef.current?.rows;
+        if (rows && rows.length > 0 && !isBeatLoopEnabledRef.current) {
+          const idx = findActiveCueIndex(rows, live.getCurrentTime());
+          if (idx >= 0) setActiveRowIndex(idx);
+        }
+        requestAnimationFrame(() => {
+          commentInputRef.current?.focus();
+        });
+      }
+      return;
+    }
     const vid = videoRef.current;
     if (!vid || !activeVideoUrl) return;
     if (vid.paused) {
@@ -900,13 +1064,21 @@ export default function App() {
       const idx = Math.min(rows.length - 1, Math.max(0, activeRowIndexRef.current));
       const targetRow = rows[idx];
       if (next && targetRow) {
-        const vid = videoRef.current;
-        if (vid && (vid.currentTime < targetRow.start_sec || vid.currentTime >= targetRow.end_sec - 0.04)) {
-          vid.currentTime = targetRow.start_sec;
-          if (compareVideoRef.current && compareMode !== 'off') {
-            compareVideoRef.current.currentTime = targetRow.start_sec;
+        if (stageModeRef.current === 'live') {
+          const cur = liveStageRef.current?.getCurrentTime() ?? currentTime;
+          if (cur < targetRow.start_sec || cur >= targetRow.end_sec - 0.04) {
+            liveStageRef.current?.seekToSec(targetRow.start_sec);
+            setCurrentTime(targetRow.start_sec);
           }
-          setCurrentTime(targetRow.start_sec);
+        } else {
+          const vid = videoRef.current;
+          if (vid && (vid.currentTime < targetRow.start_sec || vid.currentTime >= targetRow.end_sec - 0.04)) {
+            vid.currentTime = targetRow.start_sec;
+            if (compareVideoRef.current && compareMode !== 'off') {
+              compareVideoRef.current.currentTime = targetRow.start_sec;
+            }
+            setCurrentTime(targetRow.start_sec);
+          }
         }
         showToast(
           `ビートループ ON（${targetRow.beat_id}#${targetRow.cue_index} / ${targetRow.time_label}）`,
@@ -917,9 +1089,23 @@ export default function App() {
       }
       return next;
     });
-  }, [compareMode, showToast]);
+  }, [compareMode, currentTime, showToast]);
 
   const handlePauseAndFocusComment = useCallback(() => {
+    if (stageModeRef.current === 'live') {
+      liveStageRef.current?.pause();
+      if (latestSheetRef.current?.rows.length) {
+        const idx = findActiveCueIndex(
+          latestSheetRef.current.rows,
+          liveStageRef.current?.getCurrentTime() ?? currentTime
+        );
+        if (idx >= 0) setActiveRowIndex(idx);
+      }
+      requestAnimationFrame(() => {
+        commentInputRef.current?.focus();
+      });
+      return;
+    }
     const vid = videoRef.current;
     if (vid && !vid.paused) {
       vid.pause();
@@ -931,11 +1117,14 @@ export default function App() {
     requestAnimationFrame(() => {
       commentInputRef.current?.focus();
     });
-  }, []);
+  }, [currentTime]);
 
   const handleSkip = useCallback(
     (deltaSec: number) => {
-      const current = videoRef.current?.currentTime ?? currentTime;
+      const current =
+        stageModeRef.current === 'live'
+          ? (liveStageRef.current?.getCurrentTime() ?? currentTime)
+          : (videoRef.current?.currentTime ?? currentTime);
       handleSeek(current + deltaSec);
     },
     [currentTime, handleSeek]
@@ -947,6 +1136,11 @@ export default function App() {
       if (!rows || index < 0 || index >= rows.length) return;
       setActiveRowIndex(index);
       const targetSec = rows[index].start_sec;
+      if (stageModeRef.current === 'live') {
+        liveStageRef.current?.seekToSec(targetSec);
+        setCurrentTime(targetSec);
+        return;
+      }
       const vid = videoRef.current;
       if (vid) {
         vid.currentTime = targetSec;
@@ -1110,6 +1304,17 @@ export default function App() {
   }, [showToast]);
 
   const handleEnsurePausedForPick = useCallback((): number => {
+    if (stageModeRef.current === 'live') {
+      liveStageRef.current?.pause();
+      const t = liveStageRef.current?.getCurrentTime() ?? currentTime;
+      setCurrentTime(t);
+      const currentRows = latestSheetRef.current?.rows;
+      if (currentRows && currentRows.length > 0) {
+        const idx = findActiveCueIndex(currentRows, t);
+        if (idx >= 0) setActiveRowIndex((prev) => (prev === idx ? prev : idx));
+      }
+      return Math.round(t * 100) / 100;
+    }
     const vid = videoRef.current;
     if (vid && !vid.paused) {
       vid.pause();
@@ -1858,6 +2063,25 @@ export default function App() {
                 }`}
               >
                 <VideoStage
+                  stageMode={stageMode}
+                  canUseLive={Boolean(
+                    selectedEpisode?.source === 'server' && selectedEpisode?.has_remotion_props
+                  )}
+                  liveStageRef={liveStageRef}
+                  liveManifest={liveManifest}
+                  liveComposition={liveComposition}
+                  liveLoading={liveLoading}
+                  liveError={liveError}
+                  liveInitialTimeSec={liveInitialTimeSec}
+                  liveBeatSoloEnabled={liveBeatSoloEnabled}
+                  liveLoopRange={liveLoopRange}
+                  onChangeStageMode={handleChangeStageMode}
+                  onToggleLiveBeatSolo={() => setLiveBeatSoloEnabled((v) => !v)}
+                  onReloadLiveProps={handleReloadLiveProps}
+                  onLiveManifestReady={(dur, vw, vh) => {
+                    if (dur > 0) setDuration(dur);
+                    if (vw > 0 && vh > 0) setDetectedOrientation(detectVideoOrientation(vw, vh));
+                  }}
                   videoRef={videoRef}
                   compareVideoRef={compareVideoRef}
                   videoUrl={activeVideoUrl}

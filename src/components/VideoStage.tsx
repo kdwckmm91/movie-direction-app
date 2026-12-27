@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Camera,
@@ -15,6 +15,8 @@ import {
   MousePointerClick,
   Pause,
   Play,
+  Radio,
+  RefreshCw,
   Repeat,
   RotateCcw,
   RotateCw,
@@ -34,8 +36,15 @@ import type {
   EpisodeSummary,
   OrientationOverride,
   SrtEntry,
+  StageMode,
   VideoOrientation,
 } from '../types/direction';
+import type { EpisodeManifest } from '@remotion-studio/types';
+import {
+  LiveRemotionStage,
+  type LiveBeatRange,
+  type LiveRemotionStageHandle,
+} from './LiveRemotionStage';
 import { PLAYBACK_RATES, STATUS_META } from '../types/direction';
 import {
   clientToVideoCoords,
@@ -51,6 +60,20 @@ import {
 import { VideoAnnotationOverlay } from './VideoAnnotationOverlay';
 
 interface VideoStageProps {
+  stageMode: StageMode;
+  canUseLive: boolean;
+  liveStageRef: React.RefObject<LiveRemotionStageHandle | null>;
+  liveManifest: EpisodeManifest | null;
+  liveComposition: string;
+  liveLoading: boolean;
+  liveError: string | null;
+  liveInitialTimeSec: number;
+  liveBeatSoloEnabled: boolean;
+  liveLoopRange: LiveBeatRange | null;
+  onChangeStageMode: (mode: StageMode) => void;
+  onToggleLiveBeatSolo: () => void;
+  onReloadLiveProps: () => void;
+  onLiveManifestReady: (durationSec: number, width: number, height: number) => void;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   compareVideoRef: React.RefObject<HTMLVideoElement | null>;
   videoUrl: string;
@@ -118,6 +141,20 @@ interface VideoStageProps {
 }
 
 export const VideoStage: React.FC<VideoStageProps> = ({
+  stageMode,
+  canUseLive,
+  liveStageRef,
+  liveManifest,
+  liveComposition,
+  liveLoading,
+  liveError,
+  liveInitialTimeSec,
+  liveBeatSoloEnabled,
+  liveLoopRange,
+  onChangeStageMode,
+  onToggleLiveBeatSolo,
+  onReloadLiveProps,
+  onLiveManifestReady,
   videoRef,
   compareVideoRef,
   videoUrl,
@@ -185,6 +222,30 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 }) => {
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const liveContainerRef = useRef<HTMLDivElement | null>(null);
+  const isLiveMode = stageMode === 'live';
+  const [liveHmrBadgeVisible, setLiveHmrBadgeVisible] = useState(false);
+  const liveHmrTimerRef = useRef<number | null>(null);
+  const handleLiveHmrUpdated = useCallback(() => {
+    setLiveHmrBadgeVisible(true);
+    if (liveHmrTimerRef.current) window.clearTimeout(liveHmrTimerRef.current);
+    liveHmrTimerRef.current = window.setTimeout(() => setLiveHmrBadgeVisible(false), 2200);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (liveHmrTimerRef.current) window.clearTimeout(liveHmrTimerRef.current);
+    };
+  }, []);
+  const liveFps = Math.max(1, Number(liveManifest?.fps) || 30);
+  const liveResolution = useMemo(
+    () =>
+      isLiveMode && liveManifest
+        ? liveComposition === 'Ch5Shorts' || String(liveManifest.mode ?? '') === 'youtube_shorts'
+          ? { width: 1080, height: 1920 }
+          : { width: 1920, height: 1080 }
+        : null,
+    [isLiveMode, liveManifest, liveComposition]
+  );
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [hoverInfo, setHoverInfo] = useState<{
     xPercent: number;
@@ -385,9 +446,35 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             compareMode === 'side_by_side' && isComparing ? 'grid grid-cols-2 gap-px bg-[#252A36]' : 'mx-auto'
           }`}
         >
-          {/* Primary Video Container */}
+          {/* Primary Video / Live Remotion Player Container */}
           <div className="relative bg-[#06080C] w-full h-full">
-            {videoUrl ? (
+            {isLiveMode ? (
+              <LiveRemotionStage
+                ref={liveStageRef}
+                episodeKey={episodeLabel}
+                composition={liveComposition}
+                manifest={liveManifest}
+                loading={liveLoading}
+                error={liveError}
+                initialTimeSec={liveInitialTimeSec}
+                playbackRate={playbackRate}
+                volume={volume}
+                isMuted={isMuted}
+                loopRange={liveLoopRange}
+                isLoopEnabled={isBeatLoopEnabled}
+                beatSoloEnabled={liveBeatSoloEnabled}
+                containerRef={liveContainerRef}
+                onTimeUpdate={onVideoTimeUpdate}
+                onPlayStateChange={onVideoPlayStateChange}
+                onManifestReady={onLiveManifestReady}
+                onHmrUpdated={handleLiveHmrUpdated}
+                onReloadProps={onReloadLiveProps}
+                onSwitchToMp4={() => onChangeStageMode('mp4')}
+                onClickStage={() => {
+                  if (!pickModeEnabled) onTogglePlay();
+                }}
+              />
+            ) : videoUrl ? (
               <video
                 ref={videoRef}
                 src={videoUrl}
@@ -509,10 +596,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             )}
 
             {/* SVG Coordinate Picker & Annotation Marker Overlay */}
-            {videoUrl && (
+            {(videoUrl || isLiveMode) && (
               <VideoAnnotationOverlay
                 videoRef={videoRef}
                 videoUrl={videoUrl}
+                liveContainerRef={isLiveMode ? liveContainerRef : undefined}
+                liveResolution={liveResolution}
                 videoHeightVh={videoHeightVh}
                 orientation={orientation}
                 compareMode={compareMode}
@@ -806,8 +895,91 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
         {/* F-02 + Phase 2 Studio Transport Controls */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          {/* Left: Transport + Timecode + Current Beat */}
+          {/* Left: Mode Toggle + Transport + Timecode + Current Beat */}
           <div className="flex items-center gap-1.5">
+            {/* MP4 / Live Mode Segmented Toggle */}
+            <div
+              role="group"
+              aria-label="プレビューモード切替"
+              className="flex items-center bg-[#171B24] border border-[#252A36] rounded-md p-0.5 shrink-0"
+            >
+              <button
+                type="button"
+                data-testid="stage-mode-mp4"
+                onClick={() => onChangeStageMode('mp4')}
+                title="書き出し済み final.mp4 を再生"
+                className={`h-7 px-2 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  !isLiveMode
+                    ? 'bg-[#283142] text-white font-semibold'
+                    : 'text-[#8B94A6] hover:text-[#E6EAF2]'
+                }`}
+              >
+                MP4
+              </button>
+              <button
+                type="button"
+                data-testid="stage-mode-live"
+                onClick={() => onChangeStageMode('live')}
+                disabled={!canUseLive}
+                title={
+                  canUseLive
+                    ? '@remotion/player でリアルタイム描画（TSX HMR 即時反映）'
+                    : 'このエピソードには remotion_props.json がないため Live モードは利用できません'
+                }
+                className={`h-7 px-2 rounded text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-35 disabled:cursor-not-allowed ${
+                  isLiveMode
+                    ? 'bg-emerald-500/25 text-emerald-200 font-semibold'
+                    : 'text-[#8B94A6] hover:text-[#E6EAF2]'
+                }`}
+              >
+                <Radio className="w-3 h-3" />
+                <span>Live</span>
+              </button>
+            </div>
+
+            {isLiveMode && (
+              <>
+                <button
+                  type="button"
+                  data-testid="live-beat-solo-btn"
+                  onClick={onToggleLiveBeatSolo}
+                  disabled={!activeRow}
+                  title="現在ビートのみに描画範囲を限定（長尺回の高速確認用）"
+                  className={`h-8 px-2 rounded-md text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                    liveBeatSoloEnabled
+                      ? 'bg-sky-500/20 border-sky-400/55 text-sky-200'
+                      : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
+                  }`}
+                >
+                  Solo
+                </button>
+                <button
+                  type="button"
+                  data-testid="live-reload-props-btn"
+                  onClick={onReloadLiveProps}
+                  title="prepare_remotion.py 実行後の最新 remotion_props.json を再読込（フレーム維持）"
+                  className="h-8 px-2 rounded-md text-xs font-medium bg-[#171B24] border border-[#252A36] text-[#94A3B8] hover:text-white inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${liveLoading ? 'animate-spin text-blue-400' : ''}`} />
+                  <span className="hidden xl:inline">Props再読込</span>
+                </button>
+                <span
+                  data-testid="live-status-badge"
+                  className="h-7 px-2 rounded bg-emerald-500/18 border border-emerald-400/45 text-[10px] font-mono font-semibold text-emerald-200 inline-flex items-center whitespace-nowrap shrink-0"
+                >
+                  LIVE · {liveFps}fps{liveBeatSoloEnabled ? ' · SOLO' : ''}
+                </span>
+                {liveHmrBadgeVisible && (
+                  <span
+                    data-testid="hmr-updated-badge"
+                    className="h-7 px-2 rounded bg-sky-500/22 border border-sky-400/55 text-[10px] font-mono font-semibold text-sky-200 inline-flex items-center whitespace-nowrap shrink-0"
+                  >
+                    HMR 更新済
+                  </span>
+                )}
+              </>
+            )}
+
             <button
               type="button"
               onClick={onTogglePlay}
@@ -1020,8 +1192,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                     onChangeCompareMode('off');
                   }
                 }}
-                disabled={compareCandidates.length === 0 && !compareVideoUrl}
-                title="別バージョン同期比較（縦型時は並列比較がデフォルト）"
+                disabled={isLiveMode || (compareCandidates.length === 0 && !compareVideoUrl)}
+                title={
+                  isLiveMode
+                    ? '比較モードは MP4 モードで利用可'
+                    : '別バージョン同期比較（縦型時は並列比較がデフォルト）'
+                }
                 className={`h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                   compareMode !== 'off'
                     ? 'bg-amber-500/15 border-amber-500/45 text-amber-300'
@@ -1088,8 +1264,13 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             <button
               type="button"
               onClick={onCaptureFrame}
-              title="現在のフレームをPNG静止画としてクリップボードコピー＆現在Cueへ添付"
-              className="h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 bg-[#171B24] border border-[#252A36] text-[#CBD5E1] hover:text-white hover:border-[#3A4357] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              disabled={isLiveMode}
+              title={
+                isLiveMode
+                  ? '静止画キャプチャは MP4 モードで利用可'
+                  : '現在のフレームをPNG静止画としてクリップボードコピー＆現在Cueへ添付'
+              }
+              className="h-7 px-2 rounded-md text-xs font-medium flex items-center gap-1 bg-[#171B24] border border-[#252A36] text-[#CBD5E1] hover:text-white hover:border-[#3A4357] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Camera className="w-3.5 h-3.5" />
               <span>静止画</span>

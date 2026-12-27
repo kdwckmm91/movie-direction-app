@@ -1,4 +1,5 @@
 import type { DirectionSheet, EpisodeSummary, RenderMeta } from '../types/direction';
+import type { EpisodeManifest } from '@remotion-studio/types';
 
 const LOCAL_DRAFT_PREFIX = 'cutcue_local_draft__';
 
@@ -90,6 +91,27 @@ export async function fetchServerRenderMeta(
   );
   if (!res.ok) {
     return { available: false, render_meta: null };
+  }
+  return res.json();
+}
+
+export interface ServerRemotionPropsResponse {
+  available: boolean;
+  source_file: string | null;
+  composition: 'ExplainerVideo' | 'Ch5Shorts' | string | null;
+  manifest: EpisodeManifest | null;
+}
+
+export async function fetchServerRemotionProps(
+  channel: string,
+  episodeId: string
+): Promise<ServerRemotionPropsResponse> {
+  const res = await fetch(
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/remotion-props`,
+    { cache: 'no-store' }
+  );
+  if (!res.ok) {
+    return { available: false, source_file: null, composition: null, manifest: null };
   }
   return res.json();
 }

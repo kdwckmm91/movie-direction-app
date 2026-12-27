@@ -511,6 +511,7 @@ async function scanEpisodes() {
     has_video: boolean;
     has_sheet: boolean;
     has_srt: boolean;
+    has_remotion_props: boolean;
     video_size_bytes: number;
     duration_sec: number;
     updated_at: string;
@@ -585,8 +586,22 @@ async function scanEpisodes() {
 
         const hasSrt = Boolean(await findSubtitleFile(outputDir));
         const renderMeta = await readRenderMeta(outputDir);
+        let hasRemotionProps = false;
+        for (const propFile of ['remotion_props.json', 'episodeData.json']) {
+          const propPath = resolveSafeFile(outputDir, propFile);
+          if (!propPath) continue;
+          try {
+            const st = await fsp.stat(propPath);
+            if (st.isFile()) {
+              hasRemotionProps = true;
+              break;
+            }
+          } catch {
+            // missing
+          }
+        }
 
-        if (hasVideo || hasSheet) {
+        if (hasVideo || hasSheet || hasRemotionProps) {
           results.push({
             channel: chEntry.name,
             episode_id: epEntry.name,
@@ -594,6 +609,7 @@ async function scanEpisodes() {
             has_video: hasVideo,
             has_sheet: hasSheet,
             has_srt: hasSrt,
+            has_remotion_props: hasRemotionProps,
             video_size_bytes: videoSize,
             duration_sec: durationSec,
             updated_at: updatedAt,
@@ -891,6 +907,74 @@ async function startServer() {
     }
   });
 
+  // Read remotion_props.json (fallback: episodeData.json) for @remotion/player live preview
+  app.get('/api/episodes/:channel/:episodeId/remotion-props', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const outputDir = resolveEpisodeOutputDir(channel, episodeId);
+    if (!outputDir) {
+      res.status(400).json({ error: '不正なチャンネルまたはエピソードIDです。' });
+      return;
+    }
+
+    const candidates: Array<{ name: string; path: string | null }> = [
+      { name: 'remotion_props.json', path: resolveSafeFile(outputDir, 'remotion_props.json') },
+      { name: 'episodeData.json', path: resolveSafeFile(outputDir, 'episodeData.json') },
+    ];
+
+    let sourceFile = '';
+    let manifest: Record<string, unknown> | null = null;
+    for (const cand of candidates) {
+      if (!cand.path) continue;
+      try {
+        const raw = await fsp.readFile(cand.path, 'utf8');
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.manifest && typeof parsed.manifest === 'object') {
+            manifest = parsed.manifest as Record<string, unknown>;
+          } else {
+            manifest = parsed;
+          }
+          sourceFile = cand.name;
+          break;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (!manifest) {
+      res.json({ available: false, source_file: null, composition: null, manifest: null });
+      return;
+    }
+
+    const renderMeta = await readRenderMeta(outputDir);
+    let composition = renderMeta?.composition || '';
+    if (!composition) {
+      if (
+        (renderMeta && renderMeta.width > 0 && renderMeta.height > 0 && renderMeta.width < renderMeta.height) ||
+        String(manifest.mode ?? '') === 'youtube_shorts'
+      ) {
+        composition = 'Ch5Shorts';
+      } else {
+        composition = 'ExplainerVideo';
+      }
+    }
+
+    res.json({
+      available: true,
+      source_file: sourceFile,
+      composition,
+      manifest,
+    });
+  });
+
+  // Step 4-1: Mount remotion-studio/public prefixes BEFORE Vite SPA middleware
+  const remotionPublicDir = path.resolve(REPO_ROOT, 'remotion-studio/public');
+  for (const prefix of ['/episodes', '/episode', '/demo_3d']) {
+    app.use(prefix, express.static(path.join(remotionPublicDir, prefix.slice(1))));
+  }
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -906,7 +990,9 @@ async function startServer() {
   }
 
   app.listen(PORT, HOST, () => {
-    console.log(`CutCue Studio listening on http://${HOST}:${PORT}`);
+    console.log(
+      `CutCue Studio listening on http://${HOST}:${PORT} (DIRECTION_LOCAL_ONLY=${process.env.DIRECTION_LOCAL_ONLY === 'true' ? 'true' : 'false'})`
+    );
   });
 }
 
