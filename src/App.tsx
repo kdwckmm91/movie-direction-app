@@ -9,13 +9,21 @@ import {
   X,
 } from 'lucide-react';
 import { BulkClearModal, type BulkClearPayload } from './components/BulkClearModal';
+import { BlockInspectorPane } from './components/BlockInspectorPane';
+import {
+  BlockPalettePane,
+  buildStageItemFromPreset,
+  type BlockPresetDef,
+} from './components/BlockPalettePane';
 import { CueSheetPane } from './components/CueSheetPane';
 import { LocalImportModal } from './components/LocalImportModal';
 import { QuickCommentDock } from './components/QuickCommentDock';
 import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 import {
+  applyStageItemPatchToManifest,
   type LiveBeatRange,
   type LiveRemotionStageHandle,
+  type LiveStageItemPatch,
 } from './components/LiveRemotionStage';
 import { VideoStage } from './components/VideoStage';
 import {
@@ -27,6 +35,7 @@ import {
   fetchServerSubtitles,
   getServerVideoUrl,
   loadLocalSheetDraft,
+  patchServerScriptBeat,
   saveLocalSheetDraft,
   saveServerSheet,
 } from './services/directionApi';
@@ -48,7 +57,8 @@ import type {
   StageMode,
   VideoOrientation,
 } from './types/direction';
-import type { EpisodeManifest } from '@remotion-studio/types';
+import type { ComposedBeatPayload, EpisodeManifest, StageItem } from '@remotion-studio/types';
+import { findActiveBeatAtFrame } from './utils/measureLiveStageGeometry';
 import {
   buildAiPromptMarkdown,
   buildDirectionCsv,
@@ -69,6 +79,31 @@ interface AnnotationUndoEntry {
   prevComment: string;
   prevAnnotations: DirectionAnnotation[] | undefined;
   prevStatus: CueStatus;
+}
+
+interface LiveBeatUndoEntry {
+  beatId: string;
+  prevComposed: ComposedBeatPayload;
+  nextComposed: ComposedBeatPayload;
+}
+
+function replaceBeatComposedInManifest(
+  manifest: EpisodeManifest,
+  beatId: string,
+  composed: ComposedBeatPayload
+): EpisodeManifest {
+  const idx = manifest.beats.findIndex((b) => b.beatId === beatId);
+  if (idx < 0) return manifest;
+  const nextBeats = manifest.beats.slice();
+  const prevBeat = nextBeats[idx];
+  nextBeats[idx] = {
+    ...prevBeat,
+    payload: {
+      ...(prevBeat.payload ?? {}),
+      composed: structuredClone(composed),
+    },
+  };
+  return { ...manifest, beats: nextBeats };
 }
 
 interface ToastState {
@@ -278,6 +313,34 @@ export default function App() {
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveInitialTimeSec, setLiveInitialTimeSec] = useState(0);
   const [liveBeatSoloEnabled, setLiveBeatSoloEnabled] = useState(false);
+  const [liveQaDebug, setLiveQaDebug] = useState(false);
+  const [liveSelectMode, setLiveSelectMode] = useState(false);
+  const [rightPaneTab, setRightPaneTab] = useState<'cuesheet' | 'inspector' | 'palette'>('cuesheet');
+  const [selectedLiveBlock, setSelectedLiveBlock] = useState<{
+    blockId: string;
+    itemIndex: number;
+    beatId: string;
+  } | null>(null);
+  const liveSelectModeRef = useRef(false);
+  liveSelectModeRef.current = liveSelectMode;
+  const selectedLiveBlockRef = useRef<{ blockId: string; itemIndex: number; beatId: string } | null>(
+    null
+  );
+  selectedLiveBlockRef.current = selectedLiveBlock;
+  const [liveUndoStack, setLiveUndoStack] = useState<LiveBeatUndoEntry[]>([]);
+  const [liveRedoStack, setLiveRedoStack] = useState<LiveBeatUndoEntry[]>([]);
+  const [dirtyLiveBeatIds, setDirtyLiveBeatIds] = useState<string[]>([]);
+  const [isSavingLiveScript, setIsSavingLiveScript] = useState(false);
+  const liveManifestRef = useRef<EpisodeManifest | null>(null);
+  liveManifestRef.current = liveManifest;
+  const liveUndoStackRef = useRef<LiveBeatUndoEntry[]>([]);
+  liveUndoStackRef.current = liveUndoStack;
+  const liveRedoStackRef = useRef<LiveBeatUndoEntry[]>([]);
+  liveRedoStackRef.current = liveRedoStack;
+  const dirtyLiveBeatIdsRef = useRef<string[]>([]);
+  dirtyLiveBeatIdsRef.current = dirtyLiveBeatIds;
+  const pickModeEnabledRef = useRef(false);
+  pickModeEnabledRef.current = pickModeEnabled;
 
   const effectiveOrientation: VideoOrientation =
     orientationOverride === 'auto' ? detectedOrientation : orientationOverride;
@@ -744,6 +807,12 @@ export default function App() {
     setLiveBeatSoloEnabled(false);
     setLiveManifest(null);
     setLiveError(null);
+    setLiveSelectMode(false);
+    setRightPaneTab('cuesheet');
+    setSelectedLiveBlock(null);
+    setLiveUndoStack([]);
+    setLiveRedoStack([]);
+    setDirtyLiveBeatIds([]);
     setStageMode('mp4');
     setSelectedEpKey(nextKey);
   };
@@ -810,6 +879,8 @@ export default function App() {
         const curSec = liveStageRef.current?.getCurrentTime() ?? currentTime;
         liveStageRef.current?.pause();
         setIsPlaying(false);
+        setLiveSelectMode(false);
+        setSelectedLiveBlock(null);
         pendingSeekRestoreRef.current = { time: curSec, wasPlaying: false };
         setCurrentTime(curSec);
         setStageMode('mp4');
@@ -827,9 +898,286 @@ export default function App() {
 
   const handleReloadLiveProps = useCallback(() => {
     if (!selectedEpisode) return;
+    setSelectedLiveBlock(null);
+    setLiveUndoStack([]);
+    setLiveRedoStack([]);
+    setDirtyLiveBeatIds([]);
     const curSec = liveStageRef.current?.getCurrentTime() ?? currentTime;
     void loadLivePropsForEpisode(selectedEpisode, curSec);
   }, [selectedEpisode, currentTime, loadLivePropsForEpisode]);
+
+  const handleToggleLiveSelectMode = useCallback(() => {
+    if (stageModeRef.current !== 'live') return;
+    setLiveSelectMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setPickModeEnabled(false);
+      } else {
+        setSelectedLiveBlock(null);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectLiveBlock = useCallback(
+    (blockId: string | null, itemIndex: number | null, beatId: string) => {
+      if (!blockId || itemIndex === null) {
+        setSelectedLiveBlock(null);
+      } else {
+        setSelectedLiveBlock({ blockId, itemIndex, beatId });
+        setRightPaneTab('inspector');
+      }
+    },
+    []
+  );
+
+  const commitLiveBeatComposedUpdate = useCallback(
+    (beatId: string, updater: (prev: ComposedBeatPayload) => ComposedBeatPayload) => {
+      const current = liveManifestRef.current;
+      if (!current) return false;
+      const beat = current.beats.find((b) => b.beatId === beatId);
+      const prevComposed = beat?.payload?.composed;
+      if (!prevComposed) return false;
+
+      const prevSnap = structuredClone(prevComposed);
+      const nextComposed = updater(structuredClone(prevComposed));
+      const nextManifest = replaceBeatComposedInManifest(current, beatId, nextComposed);
+
+      setLiveManifest(nextManifest);
+      setLiveUndoStack((prev) => [
+        ...prev.slice(-49),
+        {
+          beatId,
+          prevComposed: prevSnap,
+          nextComposed: structuredClone(nextComposed),
+        },
+      ]);
+      setLiveRedoStack([]);
+      setDirtyLiveBeatIds((prev) => (prev.includes(beatId) ? prev : [...prev, beatId]));
+      return true;
+    },
+    []
+  );
+
+  const handleUpdateStageItem = useCallback(
+    (beatId: string, itemIndex: number, updater: (prev: StageItem) => StageItem) => {
+      commitLiveBeatComposedUpdate(beatId, (prev) => {
+        const items = Array.isArray(prev.stage_items) ? prev.stage_items.slice() : [];
+        if (itemIndex < 0 || itemIndex >= items.length) return prev;
+        items[itemIndex] = updater(items[itemIndex]);
+        return { ...prev, stage_items: items };
+      });
+    },
+    [commitLiveBeatComposedUpdate]
+  );
+
+  const handleDuplicateStageItem = useCallback(
+    (beatId: string, itemIndex: number) => {
+      const current = liveManifestRef.current;
+      const beat = current?.beats.find((b) => b.beatId === beatId);
+      const items = beat?.payload?.composed?.stage_items;
+      if (!items || itemIndex < 0 || itemIndex >= items.length) return;
+
+      const orig = items[itemIndex];
+      const existingIds = new Set(items.map((it) => it.id).filter(Boolean));
+      const baseId = (orig.id || `stage_${itemIndex}`).replace(/_copy\d*$/, '');
+      let copyNum = 1;
+      let nextId = `${baseId}_copy${copyNum}`;
+      while (existingIds.has(nextId)) {
+        copyNum += 1;
+        nextId = `${baseId}_copy${copyNum}`;
+      }
+      const maxZ = items.reduce((m, it, i) => Math.max(m, it.z ?? i + 1), 0);
+      const cloned: StageItem = {
+        ...structuredClone(orig),
+        id: nextId,
+        x: Math.min(80, Math.round(((orig.x ?? 0) + 3) * 10) / 10),
+        y: Math.min(80, Math.round(((orig.y ?? 0) + 3) * 10) / 10),
+        z: maxZ + 1,
+      };
+      const newIndex = items.length;
+      commitLiveBeatComposedUpdate(beatId, (prev) => ({
+        ...prev,
+        stage_items: [...(prev.stage_items ?? []), cloned],
+      }));
+      setSelectedLiveBlock({ blockId: nextId, itemIndex: newIndex, beatId });
+      setRightPaneTab('inspector');
+      showToast(`要素を複製しました (${nextId})`, 'info');
+    },
+    [commitLiveBeatComposedUpdate, showToast]
+  );
+
+  const handleDeleteStageItem = useCallback(
+    (beatId: string, itemIndex: number) => {
+      const current = liveManifestRef.current;
+      const beat = current?.beats.find((b) => b.beatId === beatId);
+      const items = beat?.payload?.composed?.stage_items;
+      if (!items || itemIndex < 0 || itemIndex >= items.length) return;
+      const removedId = items[itemIndex].id || `stage_${itemIndex}`;
+
+      commitLiveBeatComposedUpdate(beatId, (prev) => ({
+        ...prev,
+        stage_items: (prev.stage_items ?? []).filter((_, idx) => idx !== itemIndex),
+      }));
+      setSelectedLiveBlock(null);
+      showToast(`要素を削除しました (${removedId})`, 'info');
+    },
+    [commitLiveBeatComposedUpdate, showToast]
+  );
+
+  const handleAddBlockPreset = useCallback(
+    (preset: BlockPresetDef) => {
+      const current = liveManifestRef.current;
+      if (!current) return;
+      const fps = Math.max(1, Number(current.fps) || 30);
+      const curF = liveStageRef.current?.getCurrentFrame() ?? Math.round(currentTime * fps);
+      const beat = findActiveBeatAtFrame(current, curF);
+      const composed = beat?.payload?.composed;
+      if (!beat || !composed || composed.grid !== 'free_stage') {
+        showToast('現在のビートは free_stage ではないため追加できません', 'warning');
+        return;
+      }
+      const existing = Array.isArray(composed.stage_items) ? composed.stage_items : [];
+      const newItem = buildStageItemFromPreset(preset, existing);
+      const newIndex = existing.length;
+
+      commitLiveBeatComposedUpdate(beat.beatId, (prev) => ({
+        ...prev,
+        stage_items: [...(prev.stage_items ?? []), newItem],
+      }));
+      liveStageRef.current?.pause();
+      setIsPlaying(false);
+      setPickModeEnabled(false);
+      setLiveSelectMode(true);
+      setSelectedLiveBlock({
+        blockId: newItem.id || `stage_${newIndex}`,
+        itemIndex: newIndex,
+        beatId: beat.beatId,
+      });
+      setRightPaneTab('inspector');
+      showToast(`${preset.type} を追加しました (${newItem.id})`, 'success');
+    },
+    [currentTime, commitLiveBeatComposedUpdate, showToast]
+  );
+
+  const handleDuplicateStageItemRef = useRef(handleDuplicateStageItem);
+  handleDuplicateStageItemRef.current = handleDuplicateStageItem;
+  const handleDeleteStageItemRef = useRef(handleDeleteStageItem);
+  handleDeleteStageItemRef.current = handleDeleteStageItem;
+
+  const handleCommitStageItemPatch = useCallback(
+    (beatId: string, itemIndex: number, patch: LiveStageItemPatch) => {
+      const current = liveManifestRef.current;
+      if (!current) return;
+      const beat = current.beats.find((b) => b.beatId === beatId);
+      const prevComposed = beat?.payload?.composed;
+      if (!prevComposed) return;
+
+      const nextManifest = applyStageItemPatchToManifest(current, beatId, itemIndex, patch);
+      const nextBeat = nextManifest.beats.find((b) => b.beatId === beatId);
+      const nextComposed = nextBeat?.payload?.composed;
+      if (!nextComposed) return;
+
+      setLiveManifest(nextManifest);
+      setLiveUndoStack((prev) => [
+        ...prev.slice(-49),
+        {
+          beatId,
+          prevComposed: structuredClone(prevComposed),
+          nextComposed: structuredClone(nextComposed),
+        },
+      ]);
+      setLiveRedoStack([]);
+      setDirtyLiveBeatIds((prev) => (prev.includes(beatId) ? prev : [...prev, beatId]));
+    },
+    []
+  );
+
+  const handleUndoLiveEdit = useCallback(() => {
+    const stack = liveUndoStackRef.current;
+    const current = liveManifestRef.current;
+    if (stack.length === 0 || !current) return;
+    const last = stack[stack.length - 1];
+    setLiveUndoStack((prev) => prev.slice(0, -1));
+    setLiveRedoStack((prev) => [...prev.slice(-49), last]);
+    setLiveManifest(replaceBeatComposedInManifest(current, last.beatId, last.prevComposed));
+    setDirtyLiveBeatIds((prev) => (prev.includes(last.beatId) ? prev : [...prev, last.beatId]));
+    showToast(`${last.beatId} の配置変更を取り消しました (Undo)`, 'info');
+  }, [showToast]);
+
+  const handleRedoLiveEdit = useCallback(() => {
+    const stack = liveRedoStackRef.current;
+    const current = liveManifestRef.current;
+    if (stack.length === 0 || !current) return;
+    const last = stack[stack.length - 1];
+    setLiveRedoStack((prev) => prev.slice(0, -1));
+    setLiveUndoStack((prev) => [...prev.slice(-49), last]);
+    setLiveManifest(replaceBeatComposedInManifest(current, last.beatId, last.nextComposed));
+    setDirtyLiveBeatIds((prev) => (prev.includes(last.beatId) ? prev : [...prev, last.beatId]));
+    showToast(`${last.beatId} の配置変更をやり直しました (Redo)`, 'info');
+  }, [showToast]);
+
+  const handleSaveLiveEdits = useCallback(async () => {
+    const ep = selectedEpisode;
+    const manifest = liveManifestRef.current;
+    const dirtyIds = dirtyLiveBeatIdsRef.current;
+    if (!ep || ep.source !== 'server' || !manifest || dirtyIds.length === 0 || isSavingLiveScript) {
+      return;
+    }
+
+    setIsSavingLiveScript(true);
+    try {
+      let totalWarnings = 0;
+      let totalErrors = 0;
+      let backupCreatedAny = false;
+      const savedIds: string[] = [];
+
+      for (const beatId of dirtyIds) {
+        const beat = manifest.beats.find((b) => b.beatId === beatId);
+        const composed = beat?.payload?.composed;
+        if (!composed) continue;
+        const res = await patchServerScriptBeat(
+          ep.channel,
+          ep.episode_id,
+          beatId,
+          composed as Record<string, unknown>,
+          { runValidate: beatId === dirtyIds[dirtyIds.length - 1] }
+        );
+        savedIds.push(beatId);
+        if (res.backup_created) backupCreatedAny = true;
+        totalWarnings += res.validation_warnings?.length ?? 0;
+        totalErrors += res.validation_errors?.length ?? 0;
+      }
+
+      setDirtyLiveBeatIds((prev) => prev.filter((id) => !savedIds.includes(id)));
+      const suffix = [
+        backupCreatedAny ? '初回バックアップ作成済' : '',
+        totalErrors > 0
+          ? `validateエラー ${totalErrors}件`
+          : totalWarnings > 0
+            ? `警告 ${totalWarnings}件`
+            : 'validate OK',
+      ]
+        .filter(Boolean)
+        .join(' / ');
+      showToast(
+        `script.json へ ${savedIds.length} ビートを保存しました（${suffix}）`,
+        totalErrors > 0 ? 'warning' : 'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'script.json の保存に失敗しました';
+      showToast(msg, 'warning');
+    } finally {
+      setIsSavingLiveScript(false);
+    }
+  }, [selectedEpisode, isSavingLiveScript, showToast]);
+
+  const handleSaveLiveEditsRef = useRef(handleSaveLiveEdits);
+  handleSaveLiveEditsRef.current = handleSaveLiveEdits;
+  const handleUndoLiveEditRef = useRef(handleUndoLiveEdit);
+  handleUndoLiveEditRef.current = handleUndoLiveEdit;
+  const handleRedoLiveEditRef = useRef(handleRedoLiveEdit);
+  handleRedoLiveEditRef.current = handleRedoLiveEdit;
 
   const liveLoopRange: LiveBeatRange | null = useMemo(() => {
     if (!liveManifest) return null;
@@ -1293,6 +1641,10 @@ export default function App() {
   const handleTogglePickMode = useCallback(() => {
     setPickModeEnabled((prev) => {
       const next = !prev;
+      if (next) {
+        setLiveSelectMode(false);
+        setSelectedLiveBlock(null);
+      }
       showToast(
         next
           ? '座標取得モード ON（プレビューをクリックして座標を取得）'
@@ -1781,7 +2133,54 @@ export default function App() {
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'd') {
+        const sel = selectedLiveBlockRef.current;
+        if (stageModeRef.current === 'live' && sel) {
+          e.preventDefault();
+          handleDuplicateStageItemRef.current(sel.beatId, sel.itemIndex);
+          return;
+        }
+      }
+
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        const sel = selectedLiveBlockRef.current;
+        if (stageModeRef.current === 'live' && liveSelectModeRef.current && sel) {
+          e.preventDefault();
+          handleDeleteStageItemRef.current(sel.beatId, sel.itemIndex);
+          return;
+        }
+      }
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 's') {
+        if (stageModeRef.current === 'live' && dirtyLiveBeatIdsRef.current.length > 0) {
+          e.preventDefault();
+          void handleSaveLiveEditsRef.current();
+          return;
+        }
+      }
+
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        ((e.shiftKey && e.key.toLowerCase() === 'z') || (!e.shiftKey && e.key.toLowerCase() === 'y'))
+      ) {
+        if (stageModeRef.current === 'live' && liveRedoStackRef.current.length > 0) {
+          e.preventDefault();
+          handleRedoLiveEditRef.current();
+          return;
+        }
+      }
+
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+        if (
+          stageModeRef.current === 'live' &&
+          !pickModeEnabledRef.current &&
+          liveUndoStackRef.current.length > 0
+        ) {
+          e.preventDefault();
+          handleUndoLiveEditRef.current();
+          return;
+        }
         if (annotationUndoStackRef.current.length > 0) {
           e.preventDefault();
           handleUndoAnnotation();
@@ -1802,6 +2201,11 @@ export default function App() {
       } else if (e.key === 'c' || e.key === 'C') {
         e.preventDefault();
         handlePauseAndFocusComment();
+      } else if (e.key === 'v' || e.key === 'V') {
+        if (stageModeRef.current === 'live') {
+          e.preventDefault();
+          handleToggleLiveSelectMode();
+        }
       } else if (e.key === 'p' || e.key === 'P') {
         e.preventDefault();
         handleTogglePickMode();
@@ -2075,8 +2479,22 @@ export default function App() {
                   liveInitialTimeSec={liveInitialTimeSec}
                   liveBeatSoloEnabled={liveBeatSoloEnabled}
                   liveLoopRange={liveLoopRange}
+                  liveQaDebug={liveQaDebug}
+                  liveSelectMode={liveSelectMode}
+                  selectedLiveBlockId={selectedLiveBlock?.blockId ?? null}
+                  liveCanUndo={liveUndoStack.length > 0}
+                  liveCanRedo={liveRedoStack.length > 0}
+                  liveDirtyBeatCount={dirtyLiveBeatIds.length}
+                  liveIsSavingScript={isSavingLiveScript}
                   onChangeStageMode={handleChangeStageMode}
                   onToggleLiveBeatSolo={() => setLiveBeatSoloEnabled((v) => !v)}
+                  onToggleLiveQaDebug={() => setLiveQaDebug((v) => !v)}
+                  onToggleLiveSelectMode={handleToggleLiveSelectMode}
+                  onSelectLiveBlock={handleSelectLiveBlock}
+                  onCommitStageItemPatch={handleCommitStageItemPatch}
+                  onUndoLiveEdit={handleUndoLiveEdit}
+                  onRedoLiveEdit={handleRedoLiveEdit}
+                  onSaveLiveEdits={() => void handleSaveLiveEdits()}
                   onReloadLiveProps={handleReloadLiveProps}
                   onLiveManifestReady={(dur, vw, vh) => {
                     if (dur > 0) setDuration(dur);
@@ -2228,10 +2646,93 @@ export default function App() {
                 />
               </div>
 
-              {/* Right Pane (Flexible Remaining Width): Synchronized Direction Cue Sheet (+ Quick Comment Dock in Portrait) */}
+              {/* Right Pane (Flexible Remaining Width): Synchronized Direction Cue Sheet / Inspector / Palette */}
               <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+                {stageMode === 'live' && (
+                  <div
+                    role="tablist"
+                    aria-label="右ペイン切替"
+                    className="h-9 px-2 bg-[#0F1219] border-b border-[#222733] flex items-center gap-1 shrink-0"
+                  >
+                    {(
+                      [
+                        ['cuesheet', 'キューシート'],
+                        ['inspector', 'インスペクタ'],
+                        ['palette', '＋追加'],
+                      ] as const
+                    ).map(([tabId, label]) => (
+                      <button
+                        key={tabId}
+                        type="button"
+                        role="tab"
+                        aria-selected={rightPaneTab === tabId}
+                        data-testid={`right-tab-${tabId}`}
+                        onClick={() => setRightPaneTab(tabId)}
+                        className={`h-7 px-2.5 rounded text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          rightPaneTab === tabId
+                            ? 'bg-[#232B3A] text-white border border-sky-400/45'
+                            : 'text-[#8B94A6] hover:text-[#E6EAF2] border border-transparent'
+                        }`}
+                      >
+                        {label}
+                        {tabId === 'inspector' && selectedLiveBlock && (
+                          <span className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-sky-400 align-middle" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 <div className="flex-1 min-h-0 flex flex-col">
-                  {isLoadingSheet ? (
+                  {stageMode === 'live' && rightPaneTab === 'inspector' ? (
+                    (() => {
+                      const fps = Math.max(1, Number(liveManifest?.fps) || 30);
+                      const curF = Math.round(Math.max(0, currentTime) * fps);
+                      const activeBeat = findActiveBeatAtFrame(liveManifest, curF);
+                      const beatIdForInspector = selectedLiveBlock?.beatId || activeBeat?.beatId || '';
+                      const targetBeat =
+                        liveManifest?.beats.find((b) => b.beatId === beatIdForInspector) ?? activeBeat;
+                      const composed = targetBeat?.payload?.composed;
+                      const items = Array.isArray(composed?.stage_items) ? composed.stage_items : [];
+                      const selIdx =
+                        selectedLiveBlock &&
+                        selectedLiveBlock.beatId === targetBeat?.beatId &&
+                        selectedLiveBlock.itemIndex >= 0 &&
+                        selectedLiveBlock.itemIndex < items.length
+                          ? selectedLiveBlock.itemIndex
+                          : null;
+                      return (
+                        <BlockInspectorPane
+                          channel={selectedEpisode?.channel ?? ''}
+                          episodeId={selectedEpisode?.episode_id ?? ''}
+                          beatId={targetBeat?.beatId ?? ''}
+                          isFreeStage={composed?.grid === 'free_stage'}
+                          selectedItem={selIdx !== null ? items[selIdx] : null}
+                          selectedItemIndex={selIdx}
+                          totalItemsCount={items.length}
+                          onUpdateItem={handleUpdateStageItem}
+                          onDuplicateItem={handleDuplicateStageItem}
+                          onDeleteItem={handleDeleteStageItem}
+                        />
+                      );
+                    })()
+                  ) : stageMode === 'live' && rightPaneTab === 'palette' ? (
+                    (() => {
+                      const fps = Math.max(1, Number(liveManifest?.fps) || 30);
+                      const curF = Math.round(Math.max(0, currentTime) * fps);
+                      const activeBeat = findActiveBeatAtFrame(liveManifest, curF);
+                      const composed = activeBeat?.payload?.composed;
+                      const items = Array.isArray(composed?.stage_items) ? composed.stage_items : [];
+                      return (
+                        <BlockPalettePane
+                          activeBeatId={activeBeat?.beatId ?? ''}
+                          isFreeStage={composed?.grid === 'free_stage'}
+                          existingItemsCount={items.length}
+                          onAddBlockPreset={handleAddBlockPreset}
+                        />
+                      );
+                    })()
+                  ) : isLoadingSheet ? (
                     <div className="p-4 space-y-3 bg-[#11141B] h-full">
                       {Array.from({ length: 6 }).map((_, i) => (
                         <div key={i} className="h-20 rounded bg-[#171B24] animate-pulse" />

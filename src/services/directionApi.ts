@@ -116,6 +116,110 @@ export async function fetchServerRemotionProps(
   return res.json();
 }
 
+export interface PatchScriptBeatResponse {
+  ok: boolean;
+  beat_id: string;
+  backup_created: boolean;
+  synced_outputs: string[];
+  validation_warnings: string[];
+  validation_errors: string[];
+}
+
+export async function patchServerScriptBeat(
+  channel: string,
+  episodeId: string,
+  beatId: string,
+  composed: Record<string, unknown>,
+  options?: { layout?: string; runValidate?: boolean }
+): Promise<PatchScriptBeatResponse> {
+  const res = await fetch(
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/script/beat/${encodeURIComponent(beatId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        composed,
+        ...(options?.layout ? { layout: options.layout } : {}),
+        ...(options?.runValidate !== undefined ? { runValidate: options.runValidate } : {}),
+      }),
+    }
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `script.json の保存に失敗しました (${res.status})`);
+  }
+  return res.json();
+}
+
+export interface RemotionSourceResolveResponse {
+  found: boolean;
+  blockType: string;
+  absPath: string;
+  relativePath: string;
+  line: number;
+  cacheScope: 'leaf' | 'common';
+  cacheNote: string;
+  vscodeUrl: string;
+}
+
+export async function resolveRemotionSource(
+  blockType: string
+): Promise<RemotionSourceResolveResponse> {
+  const res = await fetch(
+    `/api/remotion-source/resolve?blockType=${encodeURIComponent(blockType)}`,
+    { cache: 'no-store' }
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `ソース位置の解決に失敗しました (${res.status})`);
+  }
+  return res.json();
+}
+
+export interface LayoutAuditIssue {
+  code?: string;
+  rule?: string;
+  severity: 'ERROR' | 'WARN';
+  beat_id?: string;
+  frame?: number;
+  message: string;
+  block_type?: string;
+}
+
+export interface LayoutAuditReport {
+  error_count?: number;
+  warn_count?: number;
+  summary?: {
+    beats_checked?: number;
+    frames_checked?: number;
+    error_count: number;
+    warn_count: number;
+    failed_beats?: string[];
+  };
+  elapsed_sec?: number;
+  issues: LayoutAuditIssue[];
+}
+
+export async function runBeatLayoutAudit(
+  channel: string,
+  episodeId: string,
+  beatId: string
+): Promise<{ ok: boolean; beat_id: string; report: LayoutAuditReport }> {
+  const res = await fetch(
+    `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/audit-layout`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ beatId }),
+    }
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `DOM 監査の実行に失敗しました (${res.status})`);
+  }
+  return res.json();
+}
+
 export function getServerVideoUrl(
   channel: string,
   episodeId: string,

@@ -10,8 +10,61 @@ import React, {
 import { Player, type PlayerRef } from '@remotion/player';
 import { ExplainerVideo } from '@remotion-studio/ExplainerVideo';
 import { Ch5ShortsVideo } from '@remotion-studio/Ch5ShortsVideo';
-import type { EpisodeManifest } from '@remotion-studio/types';
+import type { EpisodeManifest, StageItem } from '@remotion-studio/types';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
+
+export interface LiveStageItemPatch {
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  z?: number;
+  anchor?: 'top_left' | 'center';
+}
+
+export interface LiveStageDragPatch {
+  beatId: string;
+  itemIndex: number;
+  patch: LiveStageItemPatch;
+}
+
+export function applyStageItemPatchToManifest(
+  manifest: EpisodeManifest,
+  beatId: string,
+  itemIndex: number,
+  patch: LiveStageItemPatch
+): EpisodeManifest {
+  const beatIdx = manifest.beats.findIndex((b) => b.beatId === beatId);
+  if (beatIdx < 0) return manifest;
+  const beat = manifest.beats[beatIdx];
+  const composed = beat.payload?.composed;
+  if (!composed || !Array.isArray(composed.stage_items)) return manifest;
+  const target = composed.stage_items[itemIndex];
+  if (!target) return manifest;
+
+  const nextItem: StageItem = { ...target, ...patch };
+  if ('h' in patch && patch.h === undefined) {
+    delete nextItem.h;
+  }
+  const nextItems = composed.stage_items.slice();
+  nextItems[itemIndex] = nextItem;
+
+  const nextBeats = manifest.beats.slice();
+  nextBeats[beatIdx] = {
+    ...beat,
+    payload: {
+      ...(beat.payload ?? {}),
+      composed: {
+        ...composed,
+        stage_items: nextItems,
+      },
+    },
+  };
+  return {
+    ...manifest,
+    beats: nextBeats,
+  };
+}
 
 export interface LiveRemotionStageHandle {
   play: () => void;
@@ -42,6 +95,8 @@ interface LiveRemotionStageProps {
   loopRange: LiveBeatRange | null;
   isLoopEnabled: boolean;
   beatSoloEnabled: boolean;
+  qaDebug?: boolean;
+  dragPatch?: LiveStageDragPatch | null;
   containerRef?: React.RefObject<HTMLDivElement | null>;
   onTimeUpdate: (timeSec: number) => void;
   onPlayStateChange: (playing: boolean) => void;
@@ -137,6 +192,8 @@ export const LiveRemotionStage = forwardRef<LiveRemotionStageHandle, LiveRemotio
       loopRange,
       isLoopEnabled,
       beatSoloEnabled,
+      qaDebug = false,
+      dragPatch = null,
       containerRef,
       onTimeUpdate,
       onPlayStateChange,
@@ -219,19 +276,24 @@ export const LiveRemotionStage = forwardRef<LiveRemotionStageHandle, LiveRemotio
       };
     }, [episodeKey, fps, totalFrames]);
 
-    // Notify parent of duration & native resolution once manifest loads
+    const hasManifest = Boolean(manifest);
+    const manifestIdentity = manifest
+      ? `${episodeKey}::${manifest.episodeId}::${totalFrames}::${fps}`
+      : '';
+
+    // Notify parent of duration & native resolution once manifest loads (identity-scoped for 60fps drag safety)
     useEffect(() => {
-      if (!manifest) return;
+      if (!hasManifest) return;
       const durSec = totalFrames / fps;
       onManifestReadyRef.current?.(durSec, compWidth, compHeight);
-    }, [manifest, totalFrames, fps, compWidth, compHeight]);
+    }, [hasManifest, manifestIdentity, totalFrames, fps, compWidth, compHeight]);
 
-    // Restore initial frame when Player mounts / manifest loads / HMR updates
-    const prevManifestRef = useRef<EpisodeManifest | null>(null);
+    // Restore initial frame ONLY when episode/manifest identity changes or HMR triggers (NOT on 60fps dragPatch updates)
+    const prevIdentityRef = useRef<string>('');
     useEffect(() => {
-      if (!manifest) return;
-      if (prevManifestRef.current !== manifest) {
-        prevManifestRef.current = manifest;
+      if (!hasManifest) return;
+      if (prevIdentityRef.current !== manifestIdentity) {
+        prevIdentityRef.current = manifestIdentity;
         const target =
           hmrSaved !== null && Number.isFinite(hmrSaved)
             ? hmrSaved
@@ -243,7 +305,8 @@ export const LiveRemotionStage = forwardRef<LiveRemotionStageHandle, LiveRemotio
         playerRef.current?.seekTo(clamped);
       });
       return () => cancelAnimationFrame(raf);
-    }, [manifest, totalFrames, fps, initialTimeSec, hmrSaved, hmrRevision]);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [hasManifest, manifestIdentity, hmrRevision]);
 
     // Sync volume / mute to Player
     useEffect(() => {
@@ -255,18 +318,23 @@ export const LiveRemotionStage = forwardRef<LiveRemotionStageHandle, LiveRemotio
         p.unmute();
         p.setVolume(Math.min(1, Math.max(0, volume)));
       }
-    }, [volume, isMuted, manifest]);
+    }, [volume, isMuted, hasManifest]);
 
-    // Subscribe to Player frame/play/pause/ended events
+    // Subscribe to Player frame/play/pause/ended events (throttled during playback to ~15fps to avoid 60fps App re-renders)
     useEffect(() => {
       const p = playerRef.current;
       if (!p) return;
 
+      let lastEmitTs = 0;
       const handleFrameUpdate = (e: { detail: { frame: number } }) => {
         const f = e.detail.frame;
         currentFrameRef.current = f;
         window.__CUTCUE_LIVE_HMR_STATE__ = { episodeKey, frame: f, ts: Date.now() };
-        onTimeUpdateRef.current(f / fps);
+        const now = performance.now();
+        if (!playingRef.current || now - lastEmitTs >= 66) {
+          lastEmitTs = now;
+          onTimeUpdateRef.current(f / fps);
+        }
       };
       const handlePlay = () => {
         playingRef.current = true;
@@ -274,6 +342,9 @@ export const LiveRemotionStage = forwardRef<LiveRemotionStageHandle, LiveRemotio
       };
       const handlePause = () => {
         playingRef.current = false;
+        const f = p.getCurrentFrame();
+        currentFrameRef.current = f;
+        onTimeUpdateRef.current(f / fps);
         onPlayStateChangeRef.current(false);
       };
       const handleEnded = () => {
@@ -291,7 +362,7 @@ export const LiveRemotionStage = forwardRef<LiveRemotionStageHandle, LiveRemotio
         p.removeEventListener('pause', handlePause);
         p.removeEventListener('ended', handleEnded);
       };
-    }, [episodeKey, fps, manifest]);
+    }, [episodeKey, fps, hasManifest]);
 
     const seekToFrame = useCallback(
       (frame: number) => {
@@ -343,9 +414,21 @@ export const LiveRemotionStage = forwardRef<LiveRemotionStageHandle, LiveRemotio
       return { inFrame: s, outFrame: e };
     }, [beatSoloEnabled, isLoopEnabled, loopRange, totalFrames]);
 
+    const effectiveManifest = useMemo(() => {
+      if (!manifest) return null;
+      let next = manifest;
+      if (dragPatch) {
+        next = applyStageItemPatchToManifest(next, dragPatch.beatId, dragPatch.itemIndex, dragPatch.patch);
+      }
+      if (Boolean(next.qaDebug) !== Boolean(qaDebug)) {
+        next = { ...next, qaDebug: Boolean(qaDebug) };
+      }
+      return next;
+    }, [manifest, dragPatch, qaDebug]);
+
     const inputProps = useMemo(
-      () => (manifest ? { manifest } : null),
-      [manifest]
+      () => (effectiveManifest ? { manifest: effectiveManifest } : null),
+      [effectiveManifest]
     );
 
     if (loading) {

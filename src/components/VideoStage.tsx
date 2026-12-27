@@ -8,18 +8,22 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  Grid2x2,
   LayoutTemplate,
   Maximize2,
   Minimize2,
   Monitor,
+  MousePointer2,
   MousePointerClick,
   Pause,
   Play,
   Radio,
+  Redo2,
   RefreshCw,
   Repeat,
   RotateCcw,
   RotateCw,
+  Save,
   SlidersHorizontal,
   Smartphone,
   Square,
@@ -44,7 +48,10 @@ import {
   LiveRemotionStage,
   type LiveBeatRange,
   type LiveRemotionStageHandle,
+  type LiveStageDragPatch,
+  type LiveStageItemPatch,
 } from './LiveRemotionStage';
+import { DirectManipOverlay } from './DirectManipOverlay';
 import { PLAYBACK_RATES, STATUS_META } from '../types/direction';
 import {
   clientToVideoCoords,
@@ -70,8 +77,22 @@ interface VideoStageProps {
   liveInitialTimeSec: number;
   liveBeatSoloEnabled: boolean;
   liveLoopRange: LiveBeatRange | null;
+  liveQaDebug: boolean;
+  liveSelectMode: boolean;
+  selectedLiveBlockId: string | null;
+  liveCanUndo: boolean;
+  liveCanRedo: boolean;
+  liveDirtyBeatCount: number;
+  liveIsSavingScript: boolean;
   onChangeStageMode: (mode: StageMode) => void;
   onToggleLiveBeatSolo: () => void;
+  onToggleLiveQaDebug: () => void;
+  onToggleLiveSelectMode: () => void;
+  onSelectLiveBlock: (blockId: string | null, itemIndex: number | null, beatId: string) => void;
+  onCommitStageItemPatch: (beatId: string, itemIndex: number, patch: LiveStageItemPatch) => void;
+  onUndoLiveEdit: () => void;
+  onRedoLiveEdit: () => void;
+  onSaveLiveEdits: () => void;
   onReloadLiveProps: () => void;
   onLiveManifestReady: (durationSec: number, width: number, height: number) => void;
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -151,8 +172,22 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   liveInitialTimeSec,
   liveBeatSoloEnabled,
   liveLoopRange,
+  liveQaDebug,
+  liveSelectMode,
+  selectedLiveBlockId,
+  liveCanUndo,
+  liveCanRedo,
+  liveDirtyBeatCount,
+  liveIsSavingScript,
   onChangeStageMode,
   onToggleLiveBeatSolo,
+  onToggleLiveQaDebug,
+  onToggleLiveSelectMode,
+  onSelectLiveBlock,
+  onCommitStageItemPatch,
+  onUndoLiveEdit,
+  onRedoLiveEdit,
+  onSaveLiveEdits,
   onReloadLiveProps,
   onLiveManifestReady,
   videoRef,
@@ -263,6 +298,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   });
   const [primaryVideoRect, setPrimaryVideoRect] = useState<RenderedVideoRect | null>(null);
   const [splitContainerWidth, setSplitContainerWidth] = useState<number>(0);
+  const [liveDragPatch, setLiveDragPatch] = useState<LiveStageDragPatch | null>(null);
 
   const measurePrimaryVideo = useCallback(() => {
     const vid = videoRef.current;
@@ -463,6 +499,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 loopRange={liveLoopRange}
                 isLoopEnabled={isBeatLoopEnabled}
                 beatSoloEnabled={liveBeatSoloEnabled}
+                qaDebug={liveQaDebug}
+                dragPatch={liveDragPatch}
                 containerRef={liveContainerRef}
                 onTimeUpdate={onVideoTimeUpdate}
                 onPlayStateChange={onVideoPlayStateChange}
@@ -471,7 +509,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 onReloadProps={onReloadLiveProps}
                 onSwitchToMp4={() => onChangeStageMode('mp4')}
                 onClickStage={() => {
-                  if (!pickModeEnabled) onTogglePlay();
+                  if (!pickModeEnabled && !liveSelectMode) onTogglePlay();
                 }}
               />
             ) : videoUrl ? (
@@ -593,6 +631,26 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                   </span>
                 </div>
               </div>
+            )}
+
+            {/* Phase 2A: Direct Manipulation Overlay (Live Select & Edit Mode) */}
+            {isLiveMode && (
+              <DirectManipOverlay
+                enabled={liveSelectMode && !pickModeEnabled}
+                liveContainerRef={liveContainerRef}
+                manifest={liveManifest}
+                currentTimeSec={currentTime}
+                compWidth={liveResolution?.width ?? 1920}
+                compHeight={liveResolution?.height ?? 1080}
+                videoHeightVh={videoHeightVh}
+                selectedBlockId={selectedLiveBlockId}
+                onSelectBlock={onSelectLiveBlock}
+                onEnsurePausedForEdit={() => {
+                  if (isPlaying) onTogglePlay();
+                }}
+                onDragPreview={setLiveDragPatch}
+                onCommitStageItemPatch={onCommitStageItemPatch}
+              />
             )}
 
             {/* SVG Coordinate Picker & Annotation Marker Overlay */}
@@ -939,6 +997,79 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
             {isLiveMode && (
               <>
+                <button
+                  type="button"
+                  data-testid="live-select-mode-btn"
+                  onClick={onToggleLiveSelectMode}
+                  title="選択・編集モード ON/OFF (V) — free_stage 要素をドラッグ移動・8点リサイズ"
+                  className={`h-8 px-2 rounded-md text-xs font-medium border inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    liveSelectMode
+                      ? 'bg-sky-500/22 border-sky-400/65 text-sky-200'
+                      : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
+                  }`}
+                >
+                  <MousePointer2 className="w-3.5 h-3.5" />
+                  <span>編集</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="live-qa-debug-btn"
+                  onClick={onToggleLiveQaDebug}
+                  title="QAデバッグ枠（セーフゾーン・スロット寸法）表示 ON/OFF"
+                  className={`h-8 px-2 rounded-md text-xs font-medium border inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    liveQaDebug
+                      ? 'bg-emerald-500/22 border-emerald-400/60 text-emerald-200'
+                      : 'bg-[#171B24] border-[#252A36] text-[#94A3B8] hover:text-[#E6EAF2]'
+                  }`}
+                >
+                  <Grid2x2 className="w-3.5 h-3.5" />
+                  <span>QA枠</span>
+                </button>
+                <div className="flex items-center bg-[#171B24] border border-[#252A36] rounded-md p-0.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="live-undo-btn"
+                    onClick={onUndoLiveEdit}
+                    disabled={!liveCanUndo}
+                    title="配置変更を元に戻す (Cmd+Z)"
+                    className="h-7 w-7 rounded flex items-center justify-center text-[#94A3B8] hover:text-white disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="live-redo-btn"
+                    onClick={onRedoLiveEdit}
+                    disabled={!liveCanRedo}
+                    title="配置変更をやり直す (Cmd+Shift+Z)"
+                    className="h-7 w-7 rounded flex items-center justify-center text-[#94A3B8] hover:text-white disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  data-testid="live-save-script-btn"
+                  onClick={onSaveLiveEdits}
+                  disabled={liveDirtyBeatCount === 0 || liveIsSavingScript}
+                  title="変更したビートの配置を script.json と remotion_props.json に保存 (Cmd+S)"
+                  className={`h-8 px-2.5 rounded-md text-xs font-medium border inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                    liveDirtyBeatCount > 0
+                      ? 'bg-amber-500/22 border-amber-400/65 text-amber-200 hover:bg-amber-500/30'
+                      : 'bg-[#171B24] border-[#252A36] text-[#94A3B8]'
+                  }`}
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{liveIsSavingScript ? '保存中...' : 'script保存'}</span>
+                  {liveDirtyBeatCount > 0 && (
+                    <span
+                      data-testid="live-dirty-count"
+                      className="inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-[#0B0D11] text-[10px] font-bold"
+                    >
+                      {liveDirtyBeatCount}
+                    </span>
+                  )}
+                </button>
                 <button
                   type="button"
                   data-testid="live-beat-solo-btn"

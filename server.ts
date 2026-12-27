@@ -1,10 +1,14 @@
+import { execFile } from 'node:child_process';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { createServer as createViteServer } from 'vite';
+
+const execFileAsync = promisify(execFile);
 
 dotenv.config();
 
@@ -148,6 +152,213 @@ function resolveEpisodeOutputDir(channel: string, episodeId: string): string | n
     return null;
   }
   return outputDir;
+}
+
+function resolveEpisodeDir(channel: string, episodeId: string): string | null {
+  if (!SAFE_SEGMENT_RE.test(channel) || !SAFE_SEGMENT_RE.test(episodeId)) {
+    return null;
+  }
+  const epDir = path.resolve(CHANNELS_ROOT, channel, 'episodes', episodeId);
+  if (!epDir.startsWith(CHANNELS_ROOT + path.sep)) {
+    return null;
+  }
+  return epDir;
+}
+
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+const LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+
+function assertLocalWriteAccess(req: Request, res: Response): boolean {
+  if (process.env.DIRECTION_LOCAL_ONLY !== 'true') {
+    res.status(403).json({
+      error: '書き込み系 API は DIRECTION_LOCAL_ONLY=true（127.0.0.1 ローカル限定起動）時のみ利用できます。',
+    });
+    return false;
+  }
+  const remoteAddr = req.socket.remoteAddress ?? '';
+  if (!LOOPBACK_ADDRS.has(remoteAddr)) {
+    res.status(403).json({ error: 'ローカルループバック以外の接続からの書き込みは拒否されました。' });
+    return false;
+  }
+  const hostHeader = String(req.headers.host ?? '').trim();
+  if (!hostHeader || !LOCAL_HOST_RE.test(hostHeader)) {
+    res.status(403).json({ error: '許可されていない Host ヘッダです。' });
+    return false;
+  }
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.trim() !== '') {
+    if (!LOCAL_ORIGIN_RE.test(originHeader.trim())) {
+      res.status(403).json({ error: '許可されていない Origin からの書き込みリクエストです。' });
+      return false;
+    }
+  }
+  return true;
+}
+
+async function resolveVerifiedEpisodeFile(
+  channel: string,
+  episodeId: string,
+  relFile: string,
+  { allowMissing = false }: { allowMissing?: boolean } = {}
+): Promise<string | null> {
+  const epDir = resolveEpisodeDir(channel, episodeId);
+  if (!epDir) return null;
+  const candidate = path.resolve(epDir, relFile);
+  if (!candidate.startsWith(epDir + path.sep)) return null;
+
+  try {
+    const channelsReal = await fsp.realpath(CHANNELS_ROOT);
+    const epReal = await fsp.realpath(epDir);
+    if (!epReal.startsWith(channelsReal + path.sep)) return null;
+
+    try {
+      const targetReal = await fsp.realpath(candidate);
+      if (!targetReal.startsWith(epReal + path.sep)) return null;
+      return targetReal;
+    } catch (err: unknown) {
+      if (allowMissing && (err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        const parentReal = await fsp.realpath(path.dirname(candidate));
+        if (parentReal !== epReal && !parentReal.startsWith(epReal + path.sep)) return null;
+        return path.join(parentReal, path.basename(candidate));
+      }
+      return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+function isResolvedMediaPath(val: unknown, channel: string, episodeId: string): boolean {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim().replace(/^\/+/, '');
+  return (
+    trimmed.startsWith(`episodes/${channel}__${episodeId}/`) ||
+    trimmed.startsWith('episodes/') ||
+    trimmed.startsWith('episode/')
+  );
+}
+
+const MEDIA_PROP_KEYS = ['src', 'image', 'video', 'media_src'] as const;
+
+function mergeBlockPreservingAssets(
+  origBlock: Record<string, unknown> | undefined,
+  incBlock: Record<string, unknown>,
+  channel: string,
+  episodeId: string
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...incBlock };
+  const incProps =
+    incBlock.props && typeof incBlock.props === 'object' && !Array.isArray(incBlock.props)
+      ? ({ ...(incBlock.props as Record<string, unknown>) } as Record<string, unknown>)
+      : null;
+  const origProps =
+    origBlock?.props && typeof origBlock.props === 'object' && !Array.isArray(origBlock.props)
+      ? (origBlock.props as Record<string, unknown>)
+      : null;
+
+  if (incProps) {
+    for (const key of MEDIA_PROP_KEYS) {
+      if (isResolvedMediaPath(incProps[key], channel, episodeId) && origProps && key in origProps) {
+        incProps[key] = origProps[key];
+      }
+    }
+
+    // Preserve nested cue_images[].image and steps[].image
+    for (const arrKey of ['cue_images', 'steps'] as const) {
+      const incArr = incProps[arrKey];
+      const origArr = origProps?.[arrKey];
+      if (Array.isArray(incArr) && Array.isArray(origArr)) {
+        incProps[arrKey] = incArr.map((entry, idx) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+          const origEntry = origArr[idx];
+          if (!origEntry || typeof origEntry !== 'object' || Array.isArray(origEntry)) return entry;
+          const eOut = { ...(entry as Record<string, unknown>) };
+          const oRec = origEntry as Record<string, unknown>;
+          for (const mk of MEDIA_PROP_KEYS) {
+            if (isResolvedMediaPath(eOut[mk], channel, episodeId) && mk in oRec) {
+              eOut[mk] = oRec[mk];
+            }
+          }
+          return eOut;
+        });
+      }
+    }
+
+    // Prevent auto-filled props.credit from flowing back into script.json when absent originally
+    if (origBlock && (!origProps || !('credit' in origProps)) && 'credit' in incProps) {
+      delete incProps.credit;
+    }
+
+    out.props = incProps;
+  }
+
+  return out;
+}
+
+function mergeComposedPreservingScriptAssets(
+  origComposed: Record<string, unknown> | undefined,
+  incComposed: Record<string, unknown>,
+  channel: string,
+  episodeId: string
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...incComposed };
+
+  // Merge stage_items preserving script.json asset paths
+  if (Array.isArray(incComposed.stage_items)) {
+    const origItems = Array.isArray(origComposed?.stage_items)
+      ? (origComposed!.stage_items as Array<Record<string, unknown>>)
+      : [];
+    const origById = new Map<string, Record<string, unknown>>();
+    for (const oi of origItems) {
+      if (oi && typeof oi === 'object' && typeof oi.id === 'string' && oi.id.trim()) {
+        origById.set(oi.id.trim(), oi);
+      }
+    }
+    out.stage_items = incComposed.stage_items.map((item, idx) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      const rec = item as Record<string, unknown>;
+      const match =
+        (typeof rec.id === 'string' && rec.id.trim() ? origById.get(rec.id.trim()) : undefined) ??
+        origItems[idx];
+      return mergeBlockPreservingAssets(match, rec, channel, episodeId);
+    });
+  }
+
+  // Merge slots preserving script.json asset paths
+  if (incComposed.slots && typeof incComposed.slots === 'object' && !Array.isArray(incComposed.slots)) {
+    const origSlots =
+      origComposed?.slots && typeof origComposed.slots === 'object' && !Array.isArray(origComposed.slots)
+        ? (origComposed.slots as Record<string, unknown>)
+        : {};
+    const nextSlots: Record<string, unknown> = {};
+    for (const [slotKey, slotVal] of Object.entries(incComposed.slots as Record<string, unknown>)) {
+      if (!Array.isArray(slotVal)) {
+        nextSlots[slotKey] = slotVal;
+        continue;
+      }
+      const origArr = Array.isArray(origSlots[slotKey])
+        ? (origSlots[slotKey] as Array<Record<string, unknown>>)
+        : [];
+      const origById = new Map<string, Record<string, unknown>>();
+      for (const ob of origArr) {
+        if (ob && typeof ob === 'object' && typeof ob.id === 'string' && ob.id.trim()) {
+          origById.set(ob.id.trim(), ob);
+        }
+      }
+      nextSlots[slotKey] = slotVal.map((blk, idx) => {
+        if (!blk || typeof blk !== 'object' || Array.isArray(blk)) return blk;
+        const rec = blk as Record<string, unknown>;
+        const match =
+          (typeof rec.id === 'string' && rec.id.trim() ? origById.get(rec.id.trim()) : undefined) ??
+          origArr[idx];
+        return mergeBlockPreservingAssets(match, rec, channel, episodeId);
+      });
+    }
+    out.slots = nextSlots;
+  }
+
+  return out;
 }
 
 function resolveSafeFile(outputDir: string, filename: string): string | null {
@@ -968,6 +1179,355 @@ async function startServer() {
       manifest,
     });
   });
+
+  // Phase 2B: Read episode script.json (SSOT)
+  app.get('/api/episodes/:channel/:episodeId/script', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const scriptPath = await resolveVerifiedEpisodeFile(channel, episodeId, 'script.json');
+    if (!scriptPath) {
+      res.status(404).json({ error: 'script.json が見つからないか、アクセスが拒否されました。' });
+      return;
+    }
+    try {
+      const raw = await fsp.readFile(scriptPath, 'utf8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(JSON.parse(raw));
+    } catch (err) {
+      console.error('Failed to read script.json:', err);
+      res.status(500).json({ error: 'script.json の読み込みに失敗しました。' });
+    }
+  });
+
+  // Phase 2B: Patch single beat in script.json (SSOT) without polluting asset paths + sync remotion_props.json
+  app.patch(
+    '/api/episodes/:channel/:episodeId/script/beat/:beatId',
+    async (req: Request, res: Response) => {
+      if (!assertLocalWriteAccess(req, res)) return;
+
+      const { channel, episodeId, beatId } = req.params;
+      if (!SAFE_SEGMENT_RE.test(beatId)) {
+        res.status(400).json({ error: '不正な beatId です。' });
+        return;
+      }
+
+      const incomingComposed = req.body?.composed;
+      if (!incomingComposed || typeof incomingComposed !== 'object' || Array.isArray(incomingComposed)) {
+        res.status(400).json({ error: 'composed オブジェクトが必要です。' });
+        return;
+      }
+      const incomingLayout = typeof req.body?.layout === 'string' ? req.body.layout : undefined;
+      const runValidate = req.body?.runValidate !== false;
+
+      const scriptPath = await resolveVerifiedEpisodeFile(channel, episodeId, 'script.json');
+      if (!scriptPath) {
+        res.status(403).json({ error: 'script.json へのアクセスが拒否されたか、ファイルが存在しません。' });
+        return;
+      }
+
+      try {
+        const scriptRaw = await fsp.readFile(scriptPath, 'utf8');
+        const scriptObj = JSON.parse(scriptRaw) as Record<string, unknown>;
+        const sections = scriptObj.sections;
+        if (!Array.isArray(sections)) {
+          res.status(400).json({ error: 'script.json に sections 配列がありません。' });
+          return;
+        }
+
+        let targetBeat: Record<string, unknown> | null = null;
+        for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+          const sec = sections[sIdx] as Record<string, unknown>;
+          if (!sec || typeof sec !== 'object') continue;
+          const secId =
+            typeof sec.id === 'string' && sec.id.trim()
+              ? sec.id.trim()
+              : `sec_${String(sIdx + 1).padStart(2, '0')}`;
+          const beats = sec.beats;
+          if (!Array.isArray(beats)) continue;
+          for (let bIdx = 0; bIdx < beats.length; bIdx++) {
+            const b = beats[bIdx] as Record<string, unknown>;
+            if (!b || typeof b !== 'object') continue;
+            const resolvedBeatId =
+              typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `${secId}_b${bIdx + 1}`;
+            if (resolvedBeatId === beatId) {
+              targetBeat = b;
+              break;
+            }
+          }
+          if (targetBeat) break;
+        }
+
+        if (!targetBeat) {
+          res.status(404).json({ error: `beatId "${beatId}" が script.json に見つかりません。` });
+          return;
+        }
+
+        // First-time backup: script.pre_cutcue_backup.json
+        const backupPath = await resolveVerifiedEpisodeFile(
+          channel,
+          episodeId,
+          'script.pre_cutcue_backup.json',
+          { allowMissing: true }
+        );
+        let backupCreated = false;
+        if (backupPath) {
+          try {
+            await fsp.access(backupPath);
+          } catch {
+            await atomicWriteFile(backupPath, scriptRaw);
+            backupCreated = true;
+          }
+        }
+
+        const origComposed =
+          targetBeat.composed && typeof targetBeat.composed === 'object' && !Array.isArray(targetBeat.composed)
+            ? (targetBeat.composed as Record<string, unknown>)
+            : undefined;
+        targetBeat.composed = mergeComposedPreservingScriptAssets(
+          origComposed,
+          incomingComposed as Record<string, unknown>,
+          channel,
+          episodeId
+        );
+        if (incomingLayout) {
+          targetBeat.layout = incomingLayout;
+        }
+
+        await atomicWriteFile(scriptPath, JSON.stringify(scriptObj, null, 2) + '\n');
+
+        // Sync output/remotion_props.json and output/episodeData.json preserving resolved paths
+        const syncedOutputs: string[] = [];
+        for (const outName of ['remotion_props.json', 'episodeData.json'] as const) {
+          const outPath = await resolveVerifiedEpisodeFile(channel, episodeId, path.join('output', outName));
+          if (!outPath) continue;
+          try {
+            const outRaw = await fsp.readFile(outPath, 'utf8');
+            const outObj = JSON.parse(outRaw) as Record<string, unknown>;
+            const manifestObj =
+              outObj.manifest && typeof outObj.manifest === 'object'
+                ? (outObj.manifest as Record<string, unknown>)
+                : outObj;
+            if (Array.isArray(manifestObj.beats)) {
+              const mb = (manifestObj.beats as Array<Record<string, unknown>>).find(
+                (b) => b && b.beatId === beatId
+              );
+              if (mb) {
+                const prevPayload =
+                  mb.payload && typeof mb.payload === 'object'
+                    ? (mb.payload as Record<string, unknown>)
+                    : {};
+                mb.payload = {
+                  ...prevPayload,
+                  composed: incomingComposed,
+                };
+                if (incomingLayout) {
+                  mb.layout = incomingLayout;
+                }
+                await atomicWriteFile(outPath, JSON.stringify(outObj, null, 2) + '\n');
+                syncedOutputs.push(outName);
+              }
+            }
+          } catch (syncErr) {
+            console.warn(`Failed to sync ${outName}:`, syncErr);
+          }
+        }
+
+        // Optional lightweight validate_script.py check (non-blocking for save success)
+        const validationWarnings: string[] = [];
+        const validationErrors: string[] = [];
+        if (runValidate) {
+          const validatorPath = path.resolve(REPO_ROOT, 'pipeline', 'validate_script.py');
+          if (fs.existsSync(validatorPath)) {
+            try {
+              const { stdout, stderr } = await execFileAsync(
+                'python3',
+                [validatorPath, scriptPath],
+                { cwd: REPO_ROOT, timeout: 6000, maxBuffer: 2 * 1024 * 1024 }
+              );
+              for (const line of `${stdout}\n${stderr}`.split('\n')) {
+                const t = line.trim();
+                if (t.includes('[WARN]')) validationWarnings.push(t);
+                else if (t.includes('[ERROR]')) validationErrors.push(t);
+              }
+            } catch (valErr: unknown) {
+              const e = valErr as { stdout?: string; stderr?: string };
+              for (const line of `${e.stdout ?? ''}\n${e.stderr ?? ''}`.split('\n')) {
+                const t = line.trim();
+                if (t.includes('[WARN]')) validationWarnings.push(t);
+                else if (t.includes('[ERROR]')) validationErrors.push(t);
+              }
+            }
+          }
+        }
+
+        res.json({
+          ok: true,
+          beat_id: beatId,
+          backup_created: backupCreated,
+          synced_outputs: syncedOutputs,
+          validation_warnings: validationWarnings.slice(0, 20),
+          validation_errors: validationErrors.slice(0, 20),
+        });
+      } catch (err) {
+        console.error('Failed to patch script.json:', err);
+        res.status(500).json({ error: 'script.json の更新に失敗しました。' });
+      }
+    }
+  );
+
+  // Phase 2C: Resolve blockType -> remotion-studio/src file, line, and cacheScope (leaf / common)
+  app.get('/api/remotion-source/resolve', async (req: Request, res: Response) => {
+    const blockType = String(req.query.blockType ?? '').trim();
+    if (!blockType || !/^[a-zA-Z0-9_-]{1,128}$/.test(blockType)) {
+      res.status(400).json({ error: '不正な blockType です。' });
+      return;
+    }
+
+    const studioSrcDir = path.resolve(REPO_ROOT, 'remotion-studio', 'src');
+    const composedDir = path.join(studioSrcDir, 'components', 'composed');
+    const candidates: Array<{ absPath: string; relFromSrc: string; cacheScope: 'leaf' | 'common' }> = [];
+
+    try {
+      const entries = await fsp.readdir(composedDir, { withFileTypes: true });
+      const leafFiles = entries
+        .filter((e) => e.isFile() && (e.name.endsWith('Blocks.tsx') || e.name.endsWith('Block.tsx')))
+        .map((e) => e.name)
+        .sort();
+      for (const name of leafFiles) {
+        candidates.push({
+          absPath: path.join(composedDir, name),
+          relFromSrc: `components/composed/${name}`,
+          cacheScope: 'leaf',
+        });
+      }
+    } catch {
+      // composed dir missing
+    }
+
+    const composedScenePath = path.join(studioSrcDir, 'components', 'ComposedScene.tsx');
+    if (fs.existsSync(composedScenePath)) {
+      candidates.push({
+        absPath: composedScenePath,
+        relFromSrc: 'components/ComposedScene.tsx',
+        cacheScope: 'common',
+      });
+    }
+
+    const escaped = blockType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const branchRe = new RegExp(`(?:ctx\\.)?block\\.type\\s*[!=]==\\s*["']${escaped}["']`);
+
+    for (const cand of candidates) {
+      try {
+        const content = await fsp.readFile(cand.absPath, 'utf8');
+        const lines = content.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          if (branchRe.test(lines[i])) {
+            const lineNum = i + 1;
+            res.setHeader('Cache-Control', 'no-store');
+            res.json({
+              found: true,
+              blockType,
+              absPath: cand.absPath,
+              relativePath: `src/${cand.relFromSrc}`,
+              line: lineNum,
+              cacheScope: cand.cacheScope,
+              cacheNote:
+                cand.cacheScope === 'leaf'
+                  ? 'リーフファイル：このブロックを使うビートのみ再レンダーされます'
+                  : '共通ファイル：変更すると全ビートのキャッシュが再計算されます',
+              vscodeUrl: `vscode://file/${cand.absPath}:${lineNum}`,
+            });
+            return;
+          }
+        }
+      } catch {
+        // skip unreadable file
+      }
+    }
+
+    // Fallback: return ComposedScene.tsx as common target if requested explicitly or blockType not found
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      found: false,
+      blockType,
+      absPath: composedScenePath,
+      relativePath: 'src/components/ComposedScene.tsx',
+      line: 1,
+      cacheScope: 'common',
+      cacheNote: '共通ファイル：該当分岐が見つからないため ComposedScene.tsx を返却しました',
+      vscodeUrl: `vscode://file/${composedScenePath}:1`,
+    });
+  });
+
+  // Phase 2C: Run Layer 1 DOM Layout Audit (pipeline/audit_layout_dom.py --beats <beatId> --json)
+  app.post(
+    '/api/episodes/:channel/:episodeId/audit-layout',
+    async (req: Request, res: Response) => {
+      if (!assertLocalWriteAccess(req, res)) return;
+
+      const { channel, episodeId } = req.params;
+      const beatId = String(req.body?.beatId ?? '').trim();
+      if (!beatId || !SAFE_SEGMENT_RE.test(beatId)) {
+        res.status(400).json({ error: '有効な beatId を指定してください。' });
+        return;
+      }
+
+      const propsPath =
+        (await resolveVerifiedEpisodeFile(channel, episodeId, path.join('output', 'remotion_props.json'))) ??
+        (await resolveVerifiedEpisodeFile(channel, episodeId, path.join('output', 'episodeData.json')));
+      if (!propsPath) {
+        res.status(404).json({ error: 'remotion_props.json / episodeData.json が見つかりません。' });
+        return;
+      }
+
+      const auditScript = path.resolve(REPO_ROOT, 'pipeline', 'audit_layout_dom.py');
+      if (!fs.existsSync(auditScript)) {
+        res.status(500).json({ error: 'pipeline/audit_layout_dom.py が見つかりません。' });
+        return;
+      }
+
+      const env = {
+        ...process.env,
+        PATH: `/opt/homebrew/opt/node@22/bin:${process.env.PATH ?? ''}`,
+      };
+
+      const parseReport = (stdout: string): Record<string, unknown> | null => {
+        const trimmed = stdout.trim();
+        const startIdx = trimmed.indexOf('{');
+        if (startIdx < 0) return null;
+        try {
+          return JSON.parse(trimmed.slice(startIdx)) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      };
+
+      try {
+        const { stdout } = await execFileAsync(
+          'python3',
+          [auditScript, propsPath, '--beats', beatId, '--json'],
+          { cwd: REPO_ROOT, env, timeout: 45000, maxBuffer: 4 * 1024 * 1024 }
+        );
+        const report = parseReport(stdout);
+        if (!report) {
+          res.status(500).json({ error: 'DOM 監査結果 JSON の解析に失敗しました。' });
+          return;
+        }
+        res.json({ ok: true, beat_id: beatId, report });
+      } catch (err: unknown) {
+        const e = err as { stdout?: string; stderr?: string; message?: string };
+        const report = parseReport(e.stdout ?? '');
+        if (report) {
+          // audit_layout_dom.py exits with code 1 when error_count > 0; return structured report cleanly
+          res.json({ ok: true, beat_id: beatId, report });
+          return;
+        }
+        console.error('Failed to run audit_layout_dom.py:', e.stderr || e.message);
+        res.status(500).json({
+          error: `DOM レイアウト監査の実行に失敗しました: ${(e.stderr || e.message || '').slice(0, 300)}`,
+        });
+      }
+    }
+  );
 
   // Step 4-1: Mount remotion-studio/public prefixes BEFORE Vite SPA middleware
   const remotionPublicDir = path.resolve(REPO_ROOT, 'remotion-studio/public');
