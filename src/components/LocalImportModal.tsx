@@ -1,21 +1,43 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, FileVideo, FolderOpen, Loader2, Upload, X } from 'lucide-react';
-import type { DirectionSheet, EpisodeSummary } from '../types/direction';
 import {
-  decodeSubtitleBytes,
-  formatTimecode,
-  normalizeUploadedSheet,
-} from '../utils/directionUtils';
+  CheckCircle2,
+  FileVideo,
+  FolderOpen,
+  FolderSync,
+  Loader2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { EpisodeSummary, RenderMeta } from '../types/direction';
+import {
+  MAX_TRAVERSE_DEPTH,
+  MAX_TRAVERSE_FILES,
+  SKIPPED_DIR_NAMES,
+  buildLocalEpisodeFromFiles,
+  inferEpisodeNameFromPaths,
+  isDirectoryPickerSupported,
+  isVideoFilename,
+  peekEpisodeIdFromSheetFile,
+  pickLocalDirectory,
+  readRenderMetaFile,
+  scanDirectoryHandle,
+  scoreRenderMetaCandidate,
+  scoreSheetCandidate,
+  scoreSrtCandidate,
+  scoreVideoCandidate,
+  traverseFileSystemHandle,
+  type DiscoveredFile,
+} from '../utils/localFolderStore';
 
 interface LocalImportModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onImportEpisode: (episode: EpisodeSummary, compareVideoUrl?: string | null) => void;
-}
-
-interface DiscoveredFile {
-  file: File;
-  relativePath: string;
+  onImportEpisode: (
+    episode: EpisodeSummary,
+    compareVideoUrl?: string | null,
+    dirHandle?: FileSystemDirectoryHandle | null,
+    renderMeta?: RenderMeta | null
+  ) => void;
 }
 
 // Minimal extended DataTransferItem typing for folder drag-and-drop
@@ -47,10 +69,6 @@ interface WebKitFileSystemDirectoryEntry extends WebKitFileSystemEntry {
 type DataTransferItemWithEntry = DataTransferItem & {
   getAsFileSystemHandle?: () => Promise<FileSystemHandle | null>;
 };
-
-const SKIPPED_DIR_NAMES = new Set(['node_modules', '.git', '__MACOSX', '.DS_Store']);
-const MAX_TRAVERSE_DEPTH = 6;
-const MAX_TRAVERSE_FILES = 500;
 
 function readAllDirectoryEntries(
   reader: WebKitFileSystemDirectoryReader
@@ -116,126 +134,6 @@ async function traverseWebKitEntry(
   }
 }
 
-async function traverseFileSystemHandle(
-  handle: FileSystemHandle,
-  parentPath: string,
-  depth: number,
-  out: DiscoveredFile[]
-): Promise<void> {
-  if (depth > MAX_TRAVERSE_DEPTH || out.length >= MAX_TRAVERSE_FILES) return;
-  if (handle.name.startsWith('.') || SKIPPED_DIR_NAMES.has(handle.name)) return;
-
-  const currentPath = parentPath ? `${parentPath}/${handle.name}` : handle.name;
-
-  if (handle.kind === 'file') {
-    try {
-      const file = await (handle as FileSystemFileHandle).getFile();
-      out.push({ file, relativePath: currentPath });
-    } catch {
-      // Ignore unreadable file
-    }
-    return;
-  }
-
-  if (handle.kind === 'directory') {
-    try {
-      const dirHandle = handle as FileSystemDirectoryHandle & {
-        values?: () => AsyncIterableIterator<FileSystemHandle>;
-      };
-      if (typeof dirHandle.values === 'function') {
-        for await (const child of dirHandle.values()) {
-          if (out.length >= MAX_TRAVERSE_FILES) break;
-          await traverseFileSystemHandle(child, currentPath, depth + 1, out);
-        }
-      }
-    } catch {
-      // Ignore unreadable directory
-    }
-  }
-}
-
-function isVideoFilename(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower.endsWith('.mp4') || lower.endsWith('.webm') || lower.endsWith('.mov');
-}
-
-function pathInOutputDir(relPath: string): boolean {
-  const parts = relPath.toLowerCase().split('/');
-  return parts.some((seg) => seg === 'output');
-}
-
-function pathDepth(relPath: string): number {
-  return relPath.split('/').filter(Boolean).length;
-}
-
-function scoreVideoCandidate(item: DiscoveredFile): number {
-  const lower = item.file.name.toLowerCase();
-  let score = 0;
-  if (lower === 'final.mp4') score += 1000;
-  else if (lower.startsWith('final.')) score += 900;
-  else if (lower.includes('final')) score += 700;
-  else if (lower.includes('v2') || lower.includes('latest')) score += 300;
-  if (pathInOutputDir(item.relativePath)) score += 200;
-  score -= pathDepth(item.relativePath) * 10;
-  return score;
-}
-
-function scoreSheetCandidate(item: DiscoveredFile): number {
-  const lower = item.file.name.toLowerCase();
-  let score = 0;
-  if (lower === 'direction_sheet.json') score += 1000;
-  else if (lower.includes('direction_sheet')) score += 850;
-  else if (lower.includes('direction') || lower.includes('sheet')) score += 500;
-  else if (
-    lower === 'package.json' ||
-    lower === 'tsconfig.json' ||
-    lower === 'manifest.json' ||
-    lower === 'metadata.json'
-  ) {
-    score -= 500;
-  }
-  if (pathInOutputDir(item.relativePath)) score += 200;
-  score -= pathDepth(item.relativePath) * 10;
-  return score;
-}
-
-function scoreSrtCandidate(item: DiscoveredFile): number {
-  const lower = item.file.name.toLowerCase();
-  let score = 0;
-  if (lower === 'subtitles.srt') score += 1000;
-  else if (lower.endsWith('.srt') && (lower.includes('subtitle') || lower.includes('sub'))) score += 800;
-  else if (lower.endsWith('.srt')) score += 650;
-  else if (lower.endsWith('.vtt')) score += 500;
-  if (pathInOutputDir(item.relativePath)) score += 200;
-  score -= pathDepth(item.relativePath) * 10;
-  return score;
-}
-
-function inferEpisodeNameFromPaths(items: DiscoveredFile[], fallbackVideo: File | null): string {
-  const genericNames = new Set(['output', 'outputs', 'dist', 'build', 'episodes', 'channels']);
-
-  for (const item of items) {
-    const parts = item.relativePath.split('/').filter(Boolean);
-    if (parts.length >= 2) {
-      // Check parent directory segments from innermost (excluding filename) outward
-      for (let i = parts.length - 2; i >= 0; i--) {
-        const seg = parts[i].trim();
-        if (seg && !genericNames.has(seg.toLowerCase())) {
-          return seg;
-        }
-      }
-    }
-  }
-
-  if (fallbackVideo) {
-    const base = fallbackVideo.name.replace(/\.[^.]+$/, '');
-    if (base && base.toLowerCase() !== 'final') {
-      return base;
-    }
-  }
-  return '';
-}
-
 export const LocalImportModal: React.FC<LocalImportModalProps> = ({
   isOpen,
   onClose,
@@ -245,14 +143,19 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
   const [sheetFile, setSheetFile] = useState<File | null>(null);
   const [srtFile, setSrtFile] = useState<File | null>(null);
   const [compareFile, setCompareFile] = useState<File | null>(null);
+  const [renderMetaFile, setRenderMetaFile] = useState<File | null>(null);
+  const [previewRenderMeta, setPreviewRenderMeta] = useState<RenderMeta | null>(null);
+  const [dirHandle, setDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
   const [episodeName, setEpisodeName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [scanSummary, setScanSummary] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+  const supportsDirectoryPicker = isDirectoryPickerSupported();
 
   useEffect(() => {
     if (isOpen) {
@@ -260,11 +163,15 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
       setSheetFile(null);
       setSrtFile(null);
       setCompareFile(null);
+      setRenderMetaFile(null);
+      setPreviewRenderMeta(null);
+      setDirHandle(null);
       setEpisodeName('');
       setError(null);
       setScanSummary(null);
       setIsDragging(false);
       setIsScanning(false);
+      setIsImporting(false);
       dragDepthRef.current = 0;
     }
   }, [isOpen]);
@@ -283,21 +190,15 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
     };
   }, [isOpen]);
 
-  const peekEpisodeIdFromSheet = useCallback(async (file: File): Promise<string | null> => {
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      if (typeof parsed.episode_id === 'string' && parsed.episode_id.trim()) {
-        return parsed.episode_id.trim();
-      }
-    } catch {
-      // Ignore parse error during name peek; handleLoad will report detailed error
-    }
-    return null;
-  }, []);
-
   const ingestDiscoveredFiles = useCallback(
-    async (items: DiscoveredFile[], sourceLabel?: string) => {
+    async (
+      items: DiscoveredFile[],
+      options?: {
+        sourceLabel?: string;
+        replaceExisting?: boolean;
+        boundHandle?: FileSystemDirectoryHandle | null;
+      }
+    ) => {
       setError(null);
       setScanSummary(null);
 
@@ -310,9 +211,15 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
         .filter(({ file }) => isVideoFilename(file.name))
         .sort((a, b) => scoreVideoCandidate(b) - scoreVideoCandidate(a) || b.file.size - a.file.size);
 
-      const jsons = realFiles
-        .filter(({ file }) => file.name.toLowerCase().endsWith('.json'))
+      const jsonFiles = realFiles.filter(({ file }) => file.name.toLowerCase().endsWith('.json'));
+
+      const sheets = jsonFiles
+        .filter((item) => scoreSheetCandidate(item) > -200)
         .sort((a, b) => scoreSheetCandidate(b) - scoreSheetCandidate(a));
+
+      const renderMetas = jsonFiles
+        .filter((item) => scoreRenderMetaCandidate(item) > 0)
+        .sort((a, b) => scoreRenderMetaCandidate(b) - scoreRenderMetaCandidate(a));
 
       const srts = realFiles
         .filter(({ file }) => {
@@ -321,10 +228,13 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
         })
         .sort((a, b) => scoreSrtCandidate(b) - scoreSrtCandidate(a));
 
-      let pickedVideo = videoFile;
-      let pickedCompare = compareFile;
-      let pickedSheet = sheetFile;
-      let pickedSrt = srtFile;
+      const replaceExisting = Boolean(options?.replaceExisting);
+
+      let pickedVideo = replaceExisting ? null : videoFile;
+      let pickedCompare = replaceExisting ? null : compareFile;
+      let pickedSheet = replaceExisting ? null : sheetFile;
+      let pickedSrt = replaceExisting ? null : srtFile;
+      let pickedRenderMeta = replaceExisting ? null : renderMetaFile;
 
       if (videos.length > 0) {
         const primary = videos[0].file;
@@ -338,8 +248,12 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
         }
       }
 
-      if (jsons.length > 0 && scoreSheetCandidate(jsons[0]) > -200) {
-        pickedSheet = jsons[0].file;
+      if (sheets.length > 0) {
+        pickedSheet = sheets[0].file;
+      }
+
+      if (renderMetas.length > 0) {
+        pickedRenderMeta = renderMetas[0].file;
       }
 
       if (srts.length > 0) {
@@ -349,12 +263,13 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
       const detectedCount =
         (videos.length > 0 ? 1 : 0) +
         (videos.length > 1 ? 1 : 0) +
-        (jsons.length > 0 && scoreSheetCandidate(jsons[0]) > -200 ? 1 : 0) +
+        (sheets.length > 0 ? 1 : 0) +
+        (renderMetas.length > 0 ? 1 : 0) +
         (srts.length > 0 ? 1 : 0);
 
       if (detectedCount === 0) {
         setError(
-          '対応ファイル（.mp4 / direction_sheet.json / .srt）が見つかりませんでした。output フォルダまたはエピソードフォルダをドロップしてください。'
+          '対応ファイル（.mp4 / direction_sheet.json / .srt / render_meta.json）が見つかりませんでした。output フォルダまたはエピソードフォルダを選択してください。'
         );
         return;
       }
@@ -363,22 +278,31 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
       setCompareFile(pickedCompare);
       setSheetFile(pickedSheet);
       setSrtFile(pickedSrt);
+      setRenderMetaFile(pickedRenderMeta);
+      if (options && 'boundHandle' in options) {
+        setDirHandle(options.boundHandle ?? null);
+      }
+
+      const parsedMeta = await readRenderMetaFile(pickedRenderMeta);
+      setPreviewRenderMeta(parsedMeta);
 
       const detectedNames: string[] = [];
       if (videos.length > 0) detectedNames.push(videos[0].file.name);
-      if (jsons.length > 0 && scoreSheetCandidate(jsons[0]) > -200) detectedNames.push(jsons[0].file.name);
+      if (sheets.length > 0) detectedNames.push(sheets[0].file.name);
       if (srts.length > 0) detectedNames.push(srts[0].file.name);
+      if (renderMetas.length > 0) detectedNames.push(renderMetas[0].file.name);
       if (videos.length > 1) detectedNames.push(`比較: ${videos[1].file.name}`);
 
+      const sourceLabel = options?.sourceLabel;
       setScanSummary(
         `${sourceLabel ? `${sourceLabel} から ` : ''}${detectedNames.length}件を検出: ${detectedNames.join(' / ')}`
       );
 
       // Auto-populate episode name from direction_sheet.json episode_id or folder name
-      if (!episodeName.trim()) {
+      if (replaceExisting || !episodeName.trim()) {
         let inferred = '';
         if (pickedSheet) {
-          inferred = (await peekEpisodeIdFromSheet(pickedSheet)) ?? '';
+          inferred = (await peekEpisodeIdFromSheetFile(pickedSheet)) ?? '';
         }
         if (!inferred) {
           inferred = inferEpisodeNameFromPaths(realFiles, pickedVideo);
@@ -388,8 +312,35 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
         }
       }
     },
-    [videoFile, compareFile, sheetFile, srtFile, episodeName, peekEpisodeIdFromSheet]
+    [videoFile, compareFile, sheetFile, srtFile, renderMetaFile, episodeName]
   );
+
+  const handlePickReloadableDirectory = useCallback(async () => {
+    setError(null);
+    setIsScanning(true);
+    try {
+      const handle = await pickLocalDirectory();
+      if (!handle) return;
+
+      const scan = await scanDirectoryHandle(handle);
+      await ingestDiscoveredFiles(scan.discoveredFiles, {
+        sourceLabel: `「${handle.name}」フォルダ（再読込対応）`,
+        replaceExisting: true,
+        boundHandle: handle,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'SecurityError') {
+        setError(
+          'この環境ではフォルダ記憶ピッカーが制限されているため、通常のフォルダ選択へ切り替えます。'
+        );
+        folderInputRef.current?.click();
+      } else {
+        setError(err instanceof Error ? err.message : 'フォルダの読み込みに失敗しました。');
+      }
+    } finally {
+      setIsScanning(false);
+    }
+  }, [ingestDiscoveredFiles]);
 
   const handleFolderInputFiles = useCallback(
     async (fileList: FileList) => {
@@ -402,7 +353,11 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
       const rootFolder = discovered[0]?.relativePath.includes('/')
         ? discovered[0].relativePath.split('/')[0]
         : undefined;
-      await ingestDiscoveredFiles(discovered, rootFolder ? `「${rootFolder}」フォルダ` : undefined);
+      await ingestDiscoveredFiles(discovered, {
+        sourceLabel: rootFolder ? `「${rootFolder}」フォルダ` : undefined,
+        replaceExisting: true,
+        boundHandle: null,
+      });
     },
     [ingestDiscoveredFiles]
   );
@@ -472,90 +427,45 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
           }
         }
 
-        await ingestDiscoveredFiles(
-          discovered,
-          topFolderName ? `「${topFolderName}」フォルダ` : undefined
-        );
+        await ingestDiscoveredFiles(discovered, {
+          sourceLabel: topFolderName ? `「${topFolderName}」フォルダ` : undefined,
+          boundHandle: topFolderName ? null : dirHandle,
+        });
       } finally {
         setIsScanning(false);
       }
     },
-    [ingestDiscoveredFiles]
+    [ingestDiscoveredFiles, dirHandle]
   );
 
   if (!isOpen) return null;
 
   const handleLoad = async () => {
+    if (isImporting) return;
     setError(null);
     if (!videoFile && !sheetFile) {
       setError('少なくとも動画ファイル（.mp4）または direction_sheet.json を選択してください。');
       return;
     }
 
+    setIsImporting(true);
     try {
-      const safeName =
-        episodeName.trim().replace(/[^a-zA-Z0-9_-]/g, '_') ||
-        `local_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
+      const { summary, compareVideoUrl, renderMeta } = await buildLocalEpisodeFromFiles({
+        videoFile,
+        compareFile,
+        sheetFile,
+        srtFile,
+        renderMetaFile,
+        episodeName,
+        fallbackName: dirHandle?.name,
+      });
 
-      let sheet: DirectionSheet;
-      if (sheetFile) {
-        const text = await sheetFile.text();
-        sheet = normalizeUploadedSheet(JSON.parse(text), safeName);
-      } else {
-        // Generate starter 10-second Cue rows if user loads only a video file
-        sheet = {
-          episode_id: safeName,
-          channel: 'local_browser',
-          fps: 60,
-          duration_sec: 60,
-          updated_at: new Date().toISOString(),
-          rows: Array.from({ length: 6 }, (_, i) => {
-            const start = i * 10;
-            const end = (i + 1) * 10;
-            return {
-              id: `sec_01_b${i + 1}__0`,
-              beat_id: `sec_01_b${i + 1}`,
-              cue_index: 0,
-              time_label: `${formatTimecode(start)} - ${formatTimecode(end)}`,
-              start_sec: start,
-              end_sec: end,
-              narration: `セクション ${i + 1}（JSON未指定のため自動分割）`,
-              current_direction: '',
-              direction_comment: '',
-              tags: [],
-              status: 'unreviewed',
-            };
-          }),
-        };
-      }
-
-      const srtContent = srtFile ? decodeSubtitleBytes(await srtFile.arrayBuffer()) : '';
-      const localVideoUrl = videoFile ? URL.createObjectURL(videoFile) : undefined;
-      const compareVideoUrl = compareFile ? URL.createObjectURL(compareFile) : null;
-
-      const summary: EpisodeSummary = {
-        channel: sheet.channel || 'local_browser',
-        episode_id: sheet.episode_id || safeName,
-        source: 'local',
-        has_video: Boolean(localVideoUrl),
-        has_sheet: true,
-        has_srt: Boolean(srtContent),
-        video_size_bytes: videoFile?.size ?? 0,
-        duration_sec: sheet.duration_sec,
-        updated_at: sheet.updated_at,
-        row_count: sheet.rows.length,
-        needs_fix_count: sheet.rows.filter((r) => r.status === 'needs_fix').length,
-        ok_count: sheet.rows.filter((r) => r.status === 'ok').length,
-        commented_count: sheet.rows.filter((r) => r.direction_comment.trim()).length,
-        local_video_url: localVideoUrl,
-        local_sheet: sheet,
-        local_srt_content: srtContent,
-      };
-
-      onImportEpisode(summary, compareVideoUrl);
+      onImportEpisode(summary, compareVideoUrl, dirHandle, renderMeta);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ファイルの読み込みに失敗しました。');
+    } finally {
+      setIsImporting(false);
     }
   };
 
@@ -628,17 +538,43 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
                 : 'output フォルダごと、または final.mp4 / direction_sheet.json / subtitles.srt をここにドロップ'}
             </p>
             <p className="text-[11px] text-[#7C8598] mt-1">
-              エピソードフォルダごとドロップしても output 内の対象ファイルを自動検出します
+              {supportsDirectoryPicker
+                ? '「フォルダを選択（再読込対応）」を使うと、再レンダリング後に 1 クリックで最新動画へ差し替えできます'
+                : 'エピソードフォルダごとドロップしても output 内の対象ファイルを自動検出します'}
             </p>
-            <div className="mt-3 flex items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => folderInputRef.current?.click()}
-                className="h-8 px-3 rounded-md bg-[#1C2230] hover:bg-[#252D3F] border border-[#323A4D] text-xs text-[#E6EAF2] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <FolderOpen className="w-3.5 h-3.5 text-blue-300" />
-                <span>outputフォルダを選択</span>
-              </button>
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+              {supportsDirectoryPicker ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={isScanning}
+                    onClick={handlePickReloadableDirectory}
+                    className="h-8 px-3.5 rounded-md bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/50 text-xs font-medium text-blue-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  >
+                    <FolderSync className="w-3.5 h-3.5 text-blue-300" />
+                    <span>フォルダを選択（再読込対応）</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isScanning}
+                    onClick={() => folderInputRef.current?.click()}
+                    className="h-8 px-3 rounded-md bg-[#1C2230] hover:bg-[#252D3F] border border-[#323A4D] text-xs text-[#CBD5E1] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[#8B94A6]" />
+                    <span>従来方式で選択</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isScanning}
+                  onClick={() => folderInputRef.current?.click()}
+                  className="h-8 px-3 rounded-md bg-[#1C2230] hover:bg-[#252D3F] border border-[#323A4D] text-xs text-[#E6EAF2] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-blue-300" />
+                  <span>outputフォルダを選択</span>
+                </button>
+              )}
               <input
                 ref={folderInputRef}
                 type="file"
@@ -656,9 +592,28 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
           </div>
 
           {scanSummary && (
-            <div className="flex items-start gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              <span className="leading-snug">{scanSummary}</span>
+            <div className="flex items-start justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+              <div className="flex items-start gap-2 min-w-0">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-1">
+                  <span className="leading-snug block">{scanSummary}</span>
+                  {dirHandle && (
+                    <span className="text-[11px] text-blue-200/90 block">
+                      1クリック再読込が有効になります（読み込み専用権限で記憶）
+                    </span>
+                  )}
+                </div>
+              </div>
+              {previewRenderMeta?.render_profile === 'draft' && (
+                <span className="h-5 px-2 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 text-[10px] font-semibold font-mono inline-flex items-center whitespace-nowrap shrink-0">
+                  DRAFT {previewRenderMeta.height || 720}p / {previewRenderMeta.fps || 30}fps
+                </span>
+              )}
+              {previewRenderMeta?.render_profile === 'final' && (
+                <span className="h-5 px-2 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 text-[10px] font-semibold font-mono inline-flex items-center whitespace-nowrap shrink-0">
+                  FINAL {previewRenderMeta.height || 1080}p / {previewRenderMeta.fps || 60}fps
+                </span>
+              )}
             </div>
           )}
 
@@ -708,7 +663,7 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
                     if (f) {
                       setSheetFile(f);
                       if (!episodeName.trim()) {
-                        const epId = await peekEpisodeIdFromSheet(f);
+                        const epId = await peekEpisodeIdFromSheetFile(f);
                         if (epId) setEpisodeName(epId);
                       }
                     }
@@ -812,11 +767,15 @@ export const LocalImportModal: React.FC<LocalImportModalProps> = ({
           <button
             type="button"
             onClick={handleLoad}
-            disabled={isScanning}
+            disabled={isScanning || isImporting}
             className="h-8 px-4 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
-            <FileVideo className="w-3.5 h-3.5" />
-            <span>ワークスペースに読み込む</span>
+            {isImporting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <FileVideo className="w-3.5 h-3.5" />
+            )}
+            <span>{isImporting ? 'サムネイル生成・読込中...' : 'ワークスペースに読み込む'}</span>
           </button>
         </div>
       </div>

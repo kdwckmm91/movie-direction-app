@@ -369,6 +369,212 @@ function resolveSafeFile(outputDir: string, filename: string): string | null {
   return target;
 }
 
+const THUMBNAIL_CANDIDATE_FILES = [
+  'thumbnail.png',
+  'thumbnail.jpg',
+  'thumbnail.jpeg',
+  'thumbnail.webp',
+  'thumb.png',
+  'thumb.jpg',
+  'thumb.jpeg',
+  'thumb.webp',
+] as const;
+
+const THUMBNAIL_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+const THUMBNAIL_CACHE_FILENAME = '.cutcue_thumb.jpg';
+const inFlightThumbnails = new Map<string, Promise<string | null>>();
+
+async function findExistingThumbnail(
+  outputDir: string
+): Promise<{ filePath: string; contentType: string; mtimeMs: number } | null> {
+  // Check output/ first, then parent episode directory (strictly inside CHANNELS_ROOT)
+  const episodeDir = path.dirname(outputDir);
+  const searchDirs = [outputDir];
+  if (episodeDir.startsWith(CHANNELS_ROOT + path.sep)) {
+    searchDirs.push(episodeDir);
+  }
+
+  for (const dir of searchDirs) {
+    for (const filename of THUMBNAIL_CANDIDATE_FILES) {
+      const candidate = resolveSafeFile(dir, filename);
+      if (!candidate) continue;
+      try {
+        const st = await fsp.stat(candidate);
+        if (st.isFile() && st.size > 0) {
+          const ext = path.extname(filename).toLowerCase();
+          return {
+            filePath: candidate,
+            contentType: THUMBNAIL_MIME_BY_EXT[ext] ?? 'image/jpeg',
+            mtimeMs: st.mtimeMs,
+          };
+        }
+      } catch {
+        // Candidate does not exist
+      }
+    }
+  }
+
+  return null;
+}
+
+async function probeVideoDurationSec(videoPath: string): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
+        videoPath,
+      ],
+      { timeout: 8000, maxBuffer: 256 * 1024 }
+    );
+    const parsed = Number.parseFloat(stdout.trim());
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function runFfmpegFrameExtract(
+  videoPath: string,
+  seekSec: number,
+  outPath: string
+): Promise<boolean> {
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-ss',
+        String(seekSec),
+        '-i',
+        videoPath,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=320:-2',
+        '-q:v',
+        '4',
+        '-f',
+        'image2',
+        outPath,
+      ],
+      { timeout: 15000, maxBuffer: 1024 * 1024 }
+    );
+    const st = await fsp.stat(outPath);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function generateCachedThumbnail(
+  outputDir: string,
+  videoPath: string
+): Promise<string | null> {
+  const existingTask = inFlightThumbnails.get(outputDir);
+  if (existingTask) return existingTask;
+
+  const task = (async (): Promise<string | null> => {
+    const cachePath = resolveSafeFile(outputDir, THUMBNAIL_CACHE_FILENAME);
+    const tmpPath = resolveSafeFile(
+      outputDir,
+      `.cutcue_thumb.${process.pid}.${Date.now()}.tmp.jpg`
+    );
+    if (!cachePath || !tmpPath) return null;
+
+    try {
+      const durationSec = await probeVideoDurationSec(videoPath);
+      const primarySeek =
+        durationSec && durationSec > 0
+          ? Math.max(0, Math.min(3, Number((durationSec * 0.15).toFixed(2))))
+          : 3;
+
+      let ok = await runFfmpegFrameExtract(videoPath, primarySeek, tmpPath);
+      if (!ok && primarySeek > 0) {
+        ok = await runFfmpegFrameExtract(videoPath, 0, tmpPath);
+      }
+      if (!ok) {
+        await fsp.unlink(tmpPath).catch(() => {});
+        return null;
+      }
+
+      await fsp.rename(tmpPath, cachePath);
+      return cachePath;
+    } catch {
+      await fsp.unlink(tmpPath).catch(() => {});
+      return null;
+    } finally {
+      inFlightThumbnails.delete(outputDir);
+    }
+  })();
+
+  inFlightThumbnails.set(outputDir, task);
+  return task;
+}
+
+async function resolveOrGenerateThumbnail(
+  outputDir: string
+): Promise<{ filePath: string; contentType: string; mtimeMs: number } | null> {
+  // 1) Existing explicit thumbnail image in output/ or episode dir
+  const existing = await findExistingThumbnail(outputDir);
+  if (existing) return existing;
+
+  // 2) Need final.mp4 to extract or validate cache
+  const videoPath = resolveSafeFile(outputDir, 'final.mp4');
+  if (!videoPath) return null;
+
+  let videoStat: fs.Stats;
+  try {
+    videoStat = await fsp.stat(videoPath);
+    if (!videoStat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  // 3) Check cached .cutcue_thumb.jpg freshness against final.mp4 mtimeMs
+  const cachePath = resolveSafeFile(outputDir, THUMBNAIL_CACHE_FILENAME);
+  if (cachePath) {
+    try {
+      const cacheStat = await fsp.stat(cachePath);
+      if (cacheStat.isFile() && cacheStat.size > 0 && cacheStat.mtimeMs >= videoStat.mtimeMs) {
+        return {
+          filePath: cachePath,
+          contentType: 'image/jpeg',
+          mtimeMs: cacheStat.mtimeMs,
+        };
+      }
+    } catch {
+      // Cache does not exist yet
+    }
+  }
+
+  // 4) Extract representative frame via ffmpeg and cache
+  const generatedPath = await generateCachedThumbnail(outputDir, videoPath);
+  if (!generatedPath) return null;
+
+  try {
+    const st = await fsp.stat(generatedPath);
+    return {
+      filePath: generatedPath,
+      contentType: 'image/jpeg',
+      mtimeMs: st.mtimeMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function findSubtitleFile(outputDir: string): Promise<string | null> {
   const canonical = resolveSafeFile(outputDir, 'subtitles.srt');
   if (canonical) {
@@ -731,6 +937,7 @@ async function scanEpisodes() {
     ok_count: number;
     commented_count: number;
     render_meta: RenderMetaRecord | null;
+    thumbnail_url?: string;
   }> = [];
 
   try {
@@ -758,11 +965,13 @@ async function scanEpisodes() {
 
         let hasVideo = false;
         let videoSize = 0;
+        let videoMtimeMs = 0;
         try {
           const stat = await fsp.stat(videoPath);
           if (stat.isFile()) {
             hasVideo = true;
             videoSize = stat.size;
+            videoMtimeMs = stat.mtimeMs;
           }
         } catch {
           // video missing
@@ -811,6 +1020,14 @@ async function scanEpisodes() {
             // missing
           }
         }
+        const existingThumb = hasVideo ? null : await findExistingThumbnail(outputDir);
+        const thumbVer =
+          renderMeta?.video_version ||
+          (videoMtimeMs > 0 ? String(Math.floor(videoMtimeMs)) : existingThumb ? String(Math.floor(existingThumb.mtimeMs)) : '');
+        const thumbnailUrl =
+          hasVideo || existingThumb
+            ? `/api/episodes/${encodeURIComponent(chEntry.name)}/${encodeURIComponent(epEntry.name)}/thumbnail${thumbVer ? `?v=${encodeURIComponent(thumbVer)}` : ''}`
+            : undefined;
 
         if (hasVideo || hasSheet || hasRemotionProps) {
           results.push({
@@ -829,6 +1046,7 @@ async function scanEpisodes() {
             ok_count: okCount,
             commented_count: commentedCount,
             render_meta: renderMeta,
+            thumbnail_url: thumbnailUrl,
           });
         }
       }
@@ -1029,6 +1247,34 @@ async function startServer() {
       available: Boolean(renderMeta),
       render_meta: renderMeta,
     });
+  });
+
+  // Thumbnail delivery: existing thumbnail image OR ffmpeg-extracted cached JPEG (.cutcue_thumb.jpg)
+  app.get('/api/episodes/:channel/:episodeId/thumbnail', async (req: Request, res: Response) => {
+    const { channel, episodeId } = req.params;
+    const outputDir = resolveEpisodeOutputDir(channel, episodeId);
+    if (!outputDir) {
+      res.status(400).json({ error: '不正なチャンネルまたはエピソードIDです。' });
+      return;
+    }
+
+    const resolved = await resolveOrGenerateThumbnail(outputDir);
+    if (!resolved) {
+      res.status(404).end();
+      return;
+    }
+
+    try {
+      const data = await fsp.readFile(resolved.filePath);
+      res.setHeader('Content-Type', resolved.contentType);
+      res.setHeader('Content-Length', String(data.length));
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Last-Modified', new Date(resolved.mtimeMs).toUTCString());
+      res.status(200).send(data);
+    } catch {
+      res.status(404).end();
+    }
   });
 
   // F-02: HTTP 206 Partial Content Range streaming for final.mp4

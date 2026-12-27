@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ClipboardCopy,
   Download,
+  FileSpreadsheet,
   FolderPlus,
+  FolderSync,
   Keyboard,
   RefreshCw,
+  RotateCcw,
   X,
 } from 'lucide-react';
 import { BulkClearModal, type BulkClearPayload } from './components/BulkClearModal';
@@ -16,6 +20,7 @@ import {
   type BlockPresetDef,
 } from './components/BlockPalettePane';
 import { CueSheetPane } from './components/CueSheetPane';
+import { EpisodePickerPopover } from './components/EpisodePickerPopover';
 import { LocalImportModal } from './components/LocalImportModal';
 import { QuickCommentDock } from './components/QuickCommentDock';
 import { ShortcutHelpModal } from './components/ShortcutHelpModal';
@@ -27,15 +32,21 @@ import {
 } from './components/LiveRemotionStage';
 import { VideoStage } from './components/VideoStage';
 import {
+  addHiddenServerEpisodeKey,
+  clearHiddenServerEpisodeKeys,
   exportServerCsv,
   fetchServerEpisodes,
   fetchServerRemotionProps,
   fetchServerRenderMeta,
   fetchServerSheet,
   fetchServerSubtitles,
+  getServerThumbnailUrl,
   getServerVideoUrl,
+  loadHiddenServerEpisodeKeys,
   loadLocalSheetDraft,
   patchServerScriptBeat,
+  removeHiddenServerEpisodeKey,
+  removeLocalSheetDraft,
   saveLocalSheetDraft,
   saveServerSheet,
 } from './services/directionApi';
@@ -62,6 +73,7 @@ import { findActiveBeatAtFrame } from './utils/measureLiveStageGeometry';
 import {
   buildAiPromptMarkdown,
   buildDirectionCsv,
+  decodeSubtitleBytes,
   detectVideoOrientation,
   downloadDataUrl,
   downloadTextFile,
@@ -69,10 +81,26 @@ import {
   formatAnnotationToken,
   formatTimecode,
   insertTokenAtCursor,
+  normalizeUploadedSheet,
   parseSrt,
   removeTokenFromComment,
   replaceTokenInComment,
 } from './utils/directionUtils';
+import {
+  LAST_FOLDER_KEY,
+  buildLocalEpisodeFromFiles,
+  deleteFolderHandle,
+  ensureDirectoryReadPermission,
+  generateLocalVideoThumbnail,
+  getFolderHandle,
+  getLastFolderHandle,
+  isHandleNotFoundError,
+  peekEpisodeIdFromSheetFile,
+  readRenderMetaFile,
+  saveEpisodeAndLastFolderHandle,
+  scanDirectoryHandle,
+  type StoredFolderRecord,
+} from './utils/localFolderStore';
 
 interface AnnotationUndoEntry {
   rowId: string;
@@ -342,6 +370,47 @@ export default function App() {
   const pickModeEnabledRef = useRef(false);
   pickModeEnabledRef.current = pickModeEnabled;
 
+  // Local Folder Handle Persistence & 1-Click Reload State
+  const localHandlesRef = useRef<Map<string, FileSystemDirectoryHandle>>(new Map());
+  const [localHandleKeys, setLocalHandleKeys] = useState<Set<string>>(() => new Set());
+  const [lastSavedFolder, setLastSavedFolder] = useState<StoredFolderRecord | null>(null);
+  const [isResumingLastFolder, setIsResumingLastFolder] = useState(false);
+  const [isReloadingSheet, setIsReloadingSheet] = useState(false);
+  const [showSheetReloadConfirm, setShowSheetReloadConfirm] = useState(false);
+  const [isEpisodePickerOpen, setIsEpisodePickerOpen] = useState(false);
+  const [hiddenServerKeys, setHiddenServerKeys] = useState<string[]>(() =>
+    loadHiddenServerEpisodeKeys()
+  );
+  const [serverThumbNonces, setServerThumbNonces] = useState<Record<string, number>>({});
+  const trackedBlobUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeBlobUrlSafely = useCallback((url?: string | null) => {
+    if (!url || !url.startsWith('blob:')) return;
+    trackedBlobUrlsRef.current.delete(url);
+    window.setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors
+      }
+    }, 0);
+  }, []);
+
+  // Revoke any remaining local blob URLs on unmount to avoid memory leaks
+  useEffect(() => {
+    const tracked = trackedBlobUrlsRef.current;
+    return () => {
+      tracked.forEach((url) => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore revoke errors
+        }
+      });
+      tracked.clear();
+    };
+  }, []);
+
   const effectiveOrientation: VideoOrientation =
     orientationOverride === 'auto' ? detectedOrientation : orientationOverride;
   const isPortrait = effectiveOrientation === 'portrait';
@@ -475,20 +544,59 @@ export default function App() {
     setShowShortsGuide((prev) => !prev);
   }, []);
 
+  const hiddenServerKeySet = useMemo(() => new Set(hiddenServerKeys), [hiddenServerKeys]);
+
+  const visibleEpisodes = useMemo(
+    () =>
+      episodes.filter(
+        (ep) => ep.source === 'local' || !hiddenServerKeySet.has(episodeKey(ep))
+      ),
+    [episodes, hiddenServerKeySet]
+  );
+
+  const hiddenServerEpisodes = useMemo(
+    () =>
+      episodes.filter(
+        (ep) => ep.source === 'server' && hiddenServerKeySet.has(episodeKey(ep))
+      ),
+    [episodes, hiddenServerKeySet]
+  );
+
   const selectedEpisode = useMemo(
-    () => episodes.find((ep) => episodeKey(ep) === selectedEpKey) ?? null,
-    [episodes, selectedEpKey]
+    () => visibleEpisodes.find((ep) => episodeKey(ep) === selectedEpKey) ?? null,
+    [visibleEpisodes, selectedEpKey]
   );
 
   const compareCandidates = useMemo(() => {
     if (!selectedEpisode) return [];
-    return episodes.filter(
+    return visibleEpisodes.filter(
       (ep) =>
         episodeKey(ep) !== episodeKey(selectedEpisode) &&
         ep.has_video &&
         (ep.channel === selectedEpisode.channel || ep.source === 'local')
     );
-  }, [episodes, selectedEpisode]);
+  }, [visibleEpisodes, selectedEpisode]);
+
+  const getEpisodeThumbnailUrl = useCallback(
+    (ep: EpisodeSummary): string | undefined => {
+      if (ep.source === 'local') {
+        return ep.thumbnail_url;
+      }
+      if (!ep.has_video && !ep.thumbnail_url) return undefined;
+      const key = episodeKey(ep);
+      const reloadN = serverThumbNonces[key] ?? 0;
+      const baseVer = ep.render_meta?.video_version?.trim() || '';
+      if (reloadN > 0) {
+        const ver = baseVer ? `${baseVer}_${reloadN}` : `r${reloadN}`;
+        return getServerThumbnailUrl(ep.channel, ep.episode_id, ver);
+      }
+      if (ep.thumbnail_url) {
+        return ep.thumbnail_url;
+      }
+      return getServerThumbnailUrl(ep.channel, ep.episode_id, baseVer || undefined);
+    },
+    [serverThumbNonces]
+  );
 
   // Sync activeRenderMeta when episode changes & enforce 1080p coordinate base on Draft videos (Phase 3)
   useEffect(() => {
@@ -512,41 +620,267 @@ export default function App() {
     return getServerVideoUrl(selectedEpisode.channel, selectedEpisode.episode_id, ver);
   }, [selectedEpisode, activeRenderMeta?.video_version, videoReloadNonce]);
 
+  const clearStaleLocalHandle = useCallback(
+    async (key: string) => {
+      localHandlesRef.current.delete(key);
+      setLocalHandleKeys((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+      await deleteFolderHandle(key);
+      if (lastSavedFolder && (lastSavedFolder.key === key || lastSavedFolder.episodeId === selectedEpisode?.episode_id)) {
+        await deleteFolderHandle(LAST_FOLDER_KEY);
+        setLastSavedFolder(null);
+      }
+    },
+    [lastSavedFolder, selectedEpisode?.episode_id]
+  );
+
   const handleReloadVideoInPlace = useCallback(async () => {
-    if (!selectedEpisode || selectedEpisode.source !== 'server' || !selectedEpisode.has_video) return;
+    if (!selectedEpisode) return;
+
     const vid = videoRef.current;
     const savedTime = vid && Number.isFinite(vid.currentTime) ? vid.currentTime : currentTime;
     const wasPlaying = Boolean(vid && !vid.paused);
-    pendingSeekRestoreRef.current = { time: savedTime, wasPlaying };
+
+    // Server mode: reload final.mp4 & render_meta.json from Express API
+    if (selectedEpisode.source === 'server') {
+      if (!selectedEpisode.has_video) return;
+      pendingSeekRestoreRef.current = { time: savedTime, wasPlaying };
+      setIsReloadingVideo(true);
+      try {
+        const res = await fetchServerRenderMeta(selectedEpisode.channel, selectedEpisode.episode_id);
+        const nextMeta = res.render_meta ?? null;
+        setActiveRenderMeta(nextMeta);
+        if (nextMeta?.render_profile === 'draft') {
+          setCoordBaseMode('1080p');
+        }
+        const serverKey = episodeKey(selectedEpisode);
+        setEpisodes((prev) =>
+          prev.map((ep) =>
+            ep.source === 'server' &&
+            ep.channel === selectedEpisode.channel &&
+            ep.episode_id === selectedEpisode.episode_id
+              ? { ...ep, render_meta: nextMeta }
+              : ep
+          )
+        );
+        setServerThumbNonces((prev) => ({
+          ...prev,
+          [serverKey]: (prev[serverKey] ?? 0) + 1,
+        }));
+        setVideoReloadNonce((n) => n + 1);
+        showToast(
+          `動画を再読込しました（${formatTimecode(savedTime)} 位置を維持）`,
+          'success'
+        );
+      } catch {
+        const serverKey = episodeKey(selectedEpisode);
+        setServerThumbNonces((prev) => ({
+          ...prev,
+          [serverKey]: (prev[serverKey] ?? 0) + 1,
+        }));
+        setVideoReloadNonce((n) => n + 1);
+        showToast('動画を再読込しました（再生位置を維持）', 'info');
+      } finally {
+        setIsReloadingVideo(false);
+      }
+      return;
+    }
+
+    // Local mode: re-scan stored FileSystemDirectoryHandle (video + render_meta + subtitles only; protect edited sheet)
+    const key = episodeKey(selectedEpisode);
+    let handle = localHandlesRef.current.get(key) ?? null;
+    if (!handle) {
+      const stored = await getFolderHandle(key);
+      if (stored?.handle) {
+        handle = stored.handle;
+        localHandlesRef.current.set(key, handle);
+        setLocalHandleKeys((prev) => new Set(prev).add(key));
+      }
+    }
+
+    if (!handle) {
+      showToast(
+        'このエピソードには再読込用フォルダが紐付いていません。「ローカル読込」→「フォルダを選択（再読込対応）」から開き直してください。',
+        'info'
+      );
+      return;
+    }
+
     setIsReloadingVideo(true);
     try {
-      const res = await fetchServerRenderMeta(selectedEpisode.channel, selectedEpisode.episode_id);
-      const nextMeta = res.render_meta ?? null;
+      const granted = await ensureDirectoryReadPermission(handle, { allowPrompt: true });
+      if (!granted) {
+        showToast('フォルダへの読み込み許可が得られませんでした', 'warning');
+        return;
+      }
+
+      const scan = await scanDirectoryHandle(handle);
+      if (!scan.videoFile) {
+        showToast('フォルダ内に動画ファイル（final.mp4 等）が見つかりませんでした', 'warning');
+        return;
+      }
+
+      const nextVideoUrl = URL.createObjectURL(scan.videoFile);
+      trackedBlobUrlsRef.current.add(nextVideoUrl);
+      const [nextMeta, nextThumbUrl] = await Promise.all([
+        readRenderMetaFile(scan.renderMetaFile),
+        generateLocalVideoThumbnail(nextVideoUrl).catch(() => undefined),
+      ]);
+      const nextSrtContent = scan.srtFile
+        ? decodeSubtitleBytes(await scan.srtFile.arrayBuffer())
+        : '';
+
+      const prevVideoUrl = selectedEpisode.local_video_url;
+      pendingSeekRestoreRef.current = { time: savedTime, wasPlaying };
+
+      setEpisodes((prev) =>
+        prev.map((ep) =>
+          episodeKey(ep) === key
+            ? {
+                ...ep,
+                has_video: true,
+                local_video_url: nextVideoUrl,
+                video_size_bytes: scan.videoFile!.size,
+                render_meta: nextMeta,
+                has_srt: Boolean(nextSrtContent),
+                local_srt_content: nextSrtContent,
+                thumbnail_url: nextThumbUrl ?? ep.thumbnail_url,
+              }
+            : ep
+        )
+      );
+
+      setSrtEntries(parseSrt(nextSrtContent));
       setActiveRenderMeta(nextMeta);
       if (nextMeta?.render_profile === 'draft') {
         setCoordBaseMode('1080p');
       }
-      setEpisodes((prev) =>
-        prev.map((ep) =>
-          ep.source === 'server' &&
-          ep.channel === selectedEpisode.channel &&
-          ep.episode_id === selectedEpisode.episode_id
-            ? { ...ep, render_meta: nextMeta }
-            : ep
-        )
-      );
-      setVideoReloadNonce((n) => n + 1);
+
+      if (prevVideoUrl && prevVideoUrl !== nextVideoUrl) {
+        revokeBlobUrlSafely(prevVideoUrl);
+      }
+
       showToast(
-        `動画を再読込しました（${formatTimecode(savedTime)} 位置を維持）`,
+        `動画を再読込しました（${formatTimecode(savedTime)} 位置・編集中コメントを維持）`,
         'success'
       );
-    } catch {
-      setVideoReloadNonce((n) => n + 1);
-      showToast('動画を再読込しました（再生位置を維持）', 'info');
+    } catch (err) {
+      pendingSeekRestoreRef.current = null;
+      if (isHandleNotFoundError(err)) {
+        await clearStaleLocalHandle(key);
+        showToast(
+          '記憶していたフォルダが見つかりませんでした（移動または削除された可能性があります）。「ローカル読込」から再選択してください。',
+          'warning',
+          undefined,
+          5000
+        );
+      } else {
+        showToast(
+          err instanceof Error ? err.message : 'ローカル動画の再読込に失敗しました',
+          'warning'
+        );
+      }
     } finally {
       setIsReloadingVideo(false);
     }
-  }, [selectedEpisode, currentTime, showToast]);
+  }, [selectedEpisode, currentTime, showToast, revokeBlobUrlSafely, clearStaleLocalHandle]);
+
+  const executeReloadLocalSheetFromDisk = useCallback(async () => {
+    setShowSheetReloadConfirm(false);
+    if (!selectedEpisode || selectedEpisode.source !== 'local') return;
+
+    const key = episodeKey(selectedEpisode);
+    let handle = localHandlesRef.current.get(key) ?? null;
+    if (!handle) {
+      const stored = await getFolderHandle(key);
+      if (stored?.handle) {
+        handle = stored.handle;
+        localHandlesRef.current.set(key, handle);
+        setLocalHandleKeys((prev) => new Set(prev).add(key));
+      }
+    }
+    if (!handle) {
+      showToast('再読込対象のフォルダが見つかりません', 'warning');
+      return;
+    }
+
+    setIsReloadingSheet(true);
+    try {
+      const granted = await ensureDirectoryReadPermission(handle, { allowPrompt: true });
+      if (!granted) {
+        showToast('フォルダへの読み込み許可が得られませんでした', 'warning');
+        return;
+      }
+
+      const scan = await scanDirectoryHandle(handle);
+      if (!scan.sheetFile) {
+        showToast('フォルダ内に direction_sheet.json が見つかりませんでした', 'warning');
+        return;
+      }
+
+      const rawText = await scan.sheetFile.text();
+      const nextSheet = normalizeUploadedSheet(JSON.parse(rawText), selectedEpisode.episode_id);
+
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      latestSheetRef.current = nextSheet;
+      setSheet(nextSheet);
+      setSaveState('saved');
+      setLastSavedAt(nextSheet.updated_at);
+      setSelectedAnnotationId(null);
+      setAnnotationUndoStack([]);
+      saveLocalSheetDraft(key, nextSheet);
+
+      setEpisodes((prev) =>
+        prev.map((ep) =>
+          episodeKey(ep) === key
+            ? {
+                ...ep,
+                local_sheet: nextSheet,
+                updated_at: nextSheet.updated_at,
+                row_count: nextSheet.rows.length,
+                needs_fix_count: nextSheet.rows.filter((r) => r.status === 'needs_fix').length,
+                ok_count: nextSheet.rows.filter((r) => r.status === 'ok').length,
+                commented_count: nextSheet.rows.filter((r) => r.direction_comment.trim()).length,
+              }
+            : ep
+        )
+      );
+
+      if (nextSheet.rows.length > 0) {
+        const syncedIdx = findActiveCueIndex(nextSheet.rows, currentTime);
+        setActiveRowIndex(syncedIdx >= 0 ? syncedIdx : 0);
+      } else {
+        setActiveRowIndex(0);
+      }
+
+      showToast('ディスクの direction_sheet.json を再読込しました', 'success');
+    } catch (err) {
+      if (isHandleNotFoundError(err)) {
+        await clearStaleLocalHandle(key);
+        showToast(
+          '記憶していたフォルダが見つかりませんでした（移動または削除された可能性があります）。',
+          'warning',
+          undefined,
+          5000
+        );
+      } else {
+        showToast(
+          err instanceof Error ? err.message : 'direction_sheet.json の再読込に失敗しました',
+          'warning'
+        );
+      }
+    } finally {
+      setIsReloadingSheet(false);
+    }
+  }, [selectedEpisode, currentTime, showToast, clearStaleLocalHandle]);
 
   const compareVideoUrl = useMemo(() => {
     if (customCompareUrl) return customCompareUrl;
@@ -563,14 +897,15 @@ export default function App() {
     setLoadError(null);
     try {
       const data = await fetchServerEpisodes();
+      const hiddenSet = new Set(loadHiddenServerEpisodeKeys());
       setEpisodes((prev) => {
         const locals = prev.filter((e) => e.source === 'local');
         return [...locals, ...data.episodes];
       });
       setSelectedEpKey((prev) => {
-        if (prev) return prev;
-        if (data.episodes.length > 0) return episodeKey(data.episodes[0]);
-        return '';
+        if (prev && !hiddenSet.has(prev)) return prev;
+        const firstVisible = data.episodes.find((ep) => !hiddenSet.has(episodeKey(ep)));
+        return firstVisible ? episodeKey(firstVisible) : '';
       });
       if (forceReloadCurrent) {
         setEpisodeReloadNonce((n) => n + 1);
@@ -585,6 +920,19 @@ export default function App() {
   useEffect(() => {
     loadEpisodesList(false);
   }, [loadEpisodesList]);
+
+  // Load last opened local folder handle metadata from IndexedDB on startup
+  useEffect(() => {
+    let cancelled = false;
+    getLastFolderHandle().then((rec) => {
+      if (!cancelled && rec?.handle) {
+        setLastSavedFolder(rec);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Keep latestSheetRef synced
   useEffect(() => {
@@ -611,7 +959,7 @@ export default function App() {
     preExpandLayoutRef.current = null;
     commentCursorRef.current = { rowId: '', start: null, end: null };
 
-    const epCandidates = episodes.filter(
+    const epCandidates = visibleEpisodes.filter(
       (ep) => episodeKey(ep) !== episodeKey(selectedEpisode) && ep.has_video
     );
     setCompareEpisode(epCandidates[0] ?? null);
@@ -2039,48 +2387,373 @@ export default function App() {
   }, [sheet, showToast]);
 
   // Local browser import handler
-  const handleImportEpisode = (imported: EpisodeSummary, compareUrl?: string | null) => {
-    // Cancel any pending debounced save from the previous state so it cannot overwrite the freshly imported JSON
+  const handleImportEpisode = useCallback(
+    (
+      imported: EpisodeSummary,
+      compareUrl?: string | null,
+      dirHandle?: FileSystemDirectoryHandle | null,
+      renderMetaArg?: RenderMeta | null
+    ) => {
+      // Cancel any pending debounced save from the previous state so it cannot overwrite the freshly imported JSON
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      const resolvedMeta = renderMetaArg !== undefined ? renderMetaArg : (imported.render_meta ?? null);
+      const importedWithMeta: EpisodeSummary = {
+        ...imported,
+        render_meta: resolvedMeta,
+      };
+
+      if (importedWithMeta.local_video_url?.startsWith('blob:')) {
+        trackedBlobUrlsRef.current.add(importedWithMeta.local_video_url);
+      }
+      if (compareUrl?.startsWith('blob:')) {
+        trackedBlobUrlsRef.current.add(compareUrl);
+      }
+
+      const key = episodeKey(importedWithMeta);
+      let mergedEpisode = importedWithMeta;
+      let oldVideoUrlToRevoke: string | null = null;
+
+      setEpisodes((prev) => {
+        const existing = prev.find((item) => episodeKey(item) === key);
+        if (
+          existing?.local_video_url &&
+          importedWithMeta.local_video_url &&
+          existing.local_video_url !== importedWithMeta.local_video_url
+        ) {
+          oldVideoUrlToRevoke = existing.local_video_url;
+        }
+        // If re-importing only an updated JSON for the same episode, preserve already-loaded local video/SRT/render_meta
+        mergedEpisode = existing
+          ? {
+              ...importedWithMeta,
+              has_video: importedWithMeta.has_video || existing.has_video,
+              video_size_bytes: importedWithMeta.has_video
+                ? importedWithMeta.video_size_bytes
+                : existing.video_size_bytes,
+              local_video_url: importedWithMeta.local_video_url ?? existing.local_video_url,
+              has_srt: importedWithMeta.has_srt || existing.has_srt,
+              local_srt_content: importedWithMeta.local_srt_content || existing.local_srt_content,
+              render_meta: importedWithMeta.render_meta ?? existing.render_meta ?? null,
+              thumbnail_url: importedWithMeta.thumbnail_url ?? existing.thumbnail_url,
+            }
+          : importedWithMeta;
+        const filtered = prev.filter((item) => episodeKey(item) !== key);
+        return [mergedEpisode, ...filtered];
+      });
+
+      if (oldVideoUrlToRevoke) {
+        revokeBlobUrlSafely(oldVideoUrlToRevoke);
+      }
+
+      setActiveRenderMeta(mergedEpisode.render_meta ?? null);
+      if (mergedEpisode.render_meta?.render_profile === 'draft') {
+        setCoordBaseMode('1080p');
+      }
+
+      // Persist directory handle to memory & IndexedDB for 1-click reload / post-reload resume
+      if (dirHandle) {
+        localHandlesRef.current.set(key, dirHandle);
+        setLocalHandleKeys((prev) => {
+          const next = new Set(prev);
+          next.add(key);
+          return next;
+        });
+        saveEpisodeAndLastFolderHandle({
+          episodeKey: key,
+          folderName: dirHandle.name,
+          episodeId: mergedEpisode.episode_id,
+          handle: dirHandle,
+        }).then((savedRecord) => {
+          setLastSavedFolder(savedRecord);
+        });
+      }
+
+      // Overwrite localStorage draft immediately with the newly imported JSON so old drafts never win
+      if (importedWithMeta.local_sheet) {
+        saveLocalSheetDraft(key, importedWithMeta.local_sheet);
+      }
+
+      setSelectedEpKey(key);
+      // Bump reload nonce so even re-importing the exact same episode_id refreshes the active sheet
+      setEpisodeReloadNonce((n) => n + 1);
+
+      if (compareUrl) {
+        setCustomCompareUrl(compareUrl);
+        setCompareMode('ab');
+      }
+      showToast(
+        dirHandle
+          ? `ローカルエピソード「${importedWithMeta.episode_id}」を読み込みました（1クリック再読込対応）`
+          : `ローカルエピソード「${importedWithMeta.episode_id}」を最新のJSONで読み込みました`,
+        'success'
+      );
+    },
+    [revokeBlobUrlSafely, showToast]
+  );
+
+  // Resume last opened local folder in 1 click after page reload / browser restart
+  const handleResumeLastFolder = useCallback(async () => {
+    if (!lastSavedFolder?.handle || isResumingLastFolder) return;
+    setIsResumingLastFolder(true);
+    try {
+      const granted = await ensureDirectoryReadPermission(lastSavedFolder.handle, {
+        allowPrompt: true,
+      });
+      if (!granted) {
+        showToast('フォルダへの読み込み許可がキャンセルされました', 'info');
+        return;
+      }
+
+      const scan = await scanDirectoryHandle(lastSavedFolder.handle);
+      if (!scan.videoFile && !scan.sheetFile) {
+        showToast(
+          '前回のフォルダ内に対象ファイル（final.mp4 / direction_sheet.json）が見つかりませんでした。「ローカル読込」から再選択してください。',
+          'warning',
+          undefined,
+          5000
+        );
+        return;
+      }
+
+      let inferredName = '';
+      if (scan.sheetFile) {
+        inferredName = (await peekEpisodeIdFromSheetFile(scan.sheetFile)) ?? '';
+      }
+      if (!inferredName) {
+        inferredName = scan.inferredEpisodeName || lastSavedFolder.episodeId || lastSavedFolder.folderName;
+      }
+
+      const { summary, compareVideoUrl, renderMeta } = await buildLocalEpisodeFromFiles({
+        videoFile: scan.videoFile,
+        compareFile: scan.compareFile,
+        sheetFile: scan.sheetFile,
+        srtFile: scan.srtFile,
+        renderMetaFile: scan.renderMetaFile,
+        episodeName: inferredName,
+        fallbackName: lastSavedFolder.folderName,
+      });
+
+      handleImportEpisode(summary, compareVideoUrl, lastSavedFolder.handle, renderMeta);
+    } catch (err) {
+      if (isHandleNotFoundError(err)) {
+        await deleteFolderHandle(LAST_FOLDER_KEY);
+        const epKeyToDelete = lastSavedFolder.episodeKey ?? lastSavedFolder.key;
+        if (epKeyToDelete && epKeyToDelete !== LAST_FOLDER_KEY) {
+          await deleteFolderHandle(epKeyToDelete);
+        }
+        setLastSavedFolder(null);
+        showToast(
+          '前回のフォルダが見つかりませんでした（移動または削除された可能性があります）。「ローカル読込」から再選択してください。',
+          'warning',
+          undefined,
+          5000
+        );
+      } else {
+        showToast(
+          err instanceof Error ? err.message : '前回フォルダの再読込に失敗しました',
+          'warning'
+        );
+      }
+    } finally {
+      setIsResumingLastFolder(false);
+    }
+  }, [lastSavedFolder, isResumingLastFolder, handleImportEpisode, showToast]);
+
+  const resetWorkspaceWhenEmpty = useCallback(() => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-
-    const key = episodeKey(imported);
-    let mergedEpisode = imported;
-
-    setEpisodes((prev) => {
-      const existing = prev.find((item) => episodeKey(item) === key);
-      // If re-importing only an updated JSON for the same episode, preserve already-loaded local video/SRT
-      mergedEpisode = existing
-        ? {
-            ...imported,
-            has_video: imported.has_video || existing.has_video,
-            video_size_bytes: imported.has_video ? imported.video_size_bytes : existing.video_size_bytes,
-            local_video_url: imported.local_video_url ?? existing.local_video_url,
-            has_srt: imported.has_srt || existing.has_srt,
-            local_srt_content: imported.local_srt_content || existing.local_srt_content,
-          }
-        : imported;
-      const filtered = prev.filter((item) => episodeKey(item) !== key);
-      return [mergedEpisode, ...filtered];
-    });
-
-    // Overwrite localStorage draft immediately with the newly imported JSON so old drafts never win
-    if (imported.local_sheet) {
-      saveLocalSheetDraft(key, imported.local_sheet);
+    if (videoRef.current) {
+      try {
+        videoRef.current.pause();
+      } catch {
+        // Ignore pause errors
+      }
     }
+    pendingSeekRestoreRef.current = null;
+    latestSheetRef.current = null;
+    setSelectedEpKey('');
+    setSheet(null);
+    setIsLoadingSheet(false);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setActiveRowIndex(0);
+    setSrtEntries([]);
+    setActiveRenderMeta(null);
+    setLastSavedAt(null);
+    setSaveState('saved');
+    setSelectedAnnotationId(null);
+    setAnnotationUndoStack([]);
+    setCompareMode('off');
+    setCompareEpisode(null);
+    setCustomCompareUrl(null);
+    setAbShowingCompare(false);
+  }, []);
 
-    setSelectedEpKey(key);
-    // Bump reload nonce so even re-importing the exact same episode_id refreshes the active sheet
-    setEpisodeReloadNonce((n) => n + 1);
+  const syncAfterEpisodeRemoved = useCallback(
+    (removedKey: string, remainingVisible: EpisodeSummary[]) => {
+      let nextSelectedKey = selectedEpKey;
+      if (selectedEpKey === removedKey) {
+        const prevIdx = visibleEpisodes.findIndex((ep) => episodeKey(ep) === removedKey);
+        const nextEp =
+          remainingVisible.length > 0
+            ? remainingVisible[Math.min(Math.max(0, prevIdx), remainingVisible.length - 1)]
+            : null;
+        if (nextEp) {
+          nextSelectedKey = episodeKey(nextEp);
+          setSelectedEpKey(nextSelectedKey);
+        } else {
+          nextSelectedKey = '';
+          resetWorkspaceWhenEmpty();
+          return;
+        }
+      }
 
-    if (compareUrl) {
-      setCustomCompareUrl(compareUrl);
-      setCompareMode('ab');
+      if (compareEpisode && episodeKey(compareEpisode) === removedKey) {
+        const nextCompare =
+          remainingVisible.find(
+            (ep) => episodeKey(ep) !== nextSelectedKey && ep.has_video
+          ) ?? null;
+        setCompareEpisode(nextCompare);
+        if (!nextCompare && !customCompareUrl) {
+          setCompareMode('off');
+          setAbShowingCompare(false);
+        }
+      }
+    },
+    [selectedEpKey, visibleEpisodes, compareEpisode, customCompareUrl, resetWorkspaceWhenEmpty]
+  );
+
+  const handleDeleteLocalEpisode = useCallback(
+    (targetEp: EpisodeSummary) => {
+      if (targetEp.source !== 'local') return;
+      const key = episodeKey(targetEp);
+
+      if (selectedEpKey === key && saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      const remainingVisible = visibleEpisodes.filter((ep) => episodeKey(ep) !== key);
+
+      setEpisodes((prev) => prev.filter((ep) => episodeKey(ep) !== key));
+      if (targetEp.local_video_url) {
+        revokeBlobUrlSafely(targetEp.local_video_url);
+      }
+      removeLocalSheetDraft(key);
+      localHandlesRef.current.delete(key);
+      setLocalHandleKeys((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+
+      syncAfterEpisodeRemoved(key, remainingVisible);
+      showToast(`「${targetEp.episode_id}」を読み込み済みから削除しました`, 'info');
+    },
+    [selectedEpKey, visibleEpisodes, revokeBlobUrlSafely, syncAfterEpisodeRemoved, showToast]
+  );
+
+  const handleRestoreSingleHiddenServerEpisode = useCallback(
+    (key: string) => {
+      const nextHidden = removeHiddenServerEpisodeKey(key);
+      setHiddenServerKeys(nextHidden);
+      if (!selectedEpKey) {
+        setSelectedEpKey(key);
+      }
+      showToast('エピソードを一覧に復元しました', 'success');
+    },
+    [selectedEpKey, showToast]
+  );
+
+  const handleHideServerEpisode = useCallback(
+    (targetEp: EpisodeSummary) => {
+      if (targetEp.source !== 'server') return;
+      const key = episodeKey(targetEp);
+
+      // Flush pending debounced save for this server episode before hiding it from the list
+      if (selectedEpKey === key && saveTimerRef.current && latestSheetRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        persistSheetNow(latestSheetRef.current, targetEp);
+      }
+
+      const nextHidden = addHiddenServerEpisodeKey(key);
+      setHiddenServerKeys(nextHidden);
+      const remainingVisible = visibleEpisodes.filter((ep) => episodeKey(ep) !== key);
+      syncAfterEpisodeRemoved(key, remainingVisible);
+
+      showToast(
+        `「${targetEp.episode_id}」を一覧から非表示にしました（ディスク上のファイルは残っています）`,
+        'info',
+        {
+          label: '元に戻す',
+          onClick: () => handleRestoreSingleHiddenServerEpisode(key),
+        },
+        4800
+      );
+    },
+    [
+      selectedEpKey,
+      persistSheetNow,
+      visibleEpisodes,
+      syncAfterEpisodeRemoved,
+      showToast,
+      handleRestoreSingleHiddenServerEpisode,
+    ]
+  );
+
+  const handleRestoreAllHiddenServerEpisodes = useCallback(() => {
+    const restoredCount = hiddenServerEpisodes.length;
+    const firstRestored = hiddenServerEpisodes[0] ?? null;
+    clearHiddenServerEpisodeKeys();
+    setHiddenServerKeys([]);
+    if (!selectedEpKey && firstRestored) {
+      setSelectedEpKey(episodeKey(firstRestored));
     }
-    showToast(`ローカルエピソード「${imported.episode_id}」を最新のJSONで読み込みました`, 'success');
-  };
+    if (restoredCount > 0) {
+      showToast(`非表示のエピソード ${restoredCount}件を復元しました`, 'success');
+    }
+  }, [hiddenServerEpisodes, selectedEpKey, showToast]);
+
+  const episodeHasLocalEdits = useCallback(
+    (ep: EpisodeSummary): boolean => {
+      if (ep.source !== 'local') return false;
+      const key = episodeKey(ep);
+      if (key === selectedEpKey && sheet) {
+        if (saveState === 'dirty') return true;
+        return sheet.rows.some(
+          (r) =>
+            r.direction_comment.trim().length > 0 ||
+            r.tags.length > 0 ||
+            (r.annotations && r.annotations.length > 0) ||
+            (r.captures && r.captures.length > 0) ||
+            r.status !== 'unreviewed'
+        );
+      }
+      if (ep.commented_count > 0 || ep.needs_fix_count > 0 || ep.ok_count > 0) {
+        return true;
+      }
+      const candidateSheet = ep.local_sheet ?? loadLocalSheetDraft(key);
+      if (!candidateSheet) return false;
+      return candidateSheet.rows.some(
+        (r) =>
+          r.direction_comment.trim().length > 0 ||
+          r.tags.length > 0 ||
+          (r.annotations && r.annotations.length > 0) ||
+          (r.captures && r.captures.length > 0) ||
+          r.status !== 'unreviewed'
+      );
+    },
+    [selectedEpKey, sheet, saveState]
+  );
 
   // Section 5.2: Keyboard-first shortcuts with strict text-input & IME guard
   useEffect(() => {
@@ -2088,6 +2761,10 @@ export default function App() {
       if (e.isComposing) return;
 
       if (e.key === 'Escape') {
+        if (showSheetReloadConfirm) {
+          setShowSheetReloadConfirm(false);
+          return;
+        }
         if (previewCapture) {
           setPreviewCapture(null);
           return;
@@ -2111,6 +2788,8 @@ export default function App() {
       }
 
       if (
+        isEpisodePickerOpen ||
+        showSheetReloadConfirm ||
         isLocalImportOpen ||
         isBulkClearOpen ||
         isShortcutHelpOpen ||
@@ -2238,6 +2917,8 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    isEpisodePickerOpen,
+    showSheetReloadConfirm,
     isLocalImportOpen,
     isBulkClearOpen,
     isShortcutHelpOpen,
@@ -2267,6 +2948,43 @@ export default function App() {
     [rows]
   );
 
+  const hasActiveLocalHandle = Boolean(
+    selectedEpisode &&
+      selectedEpisode.source === 'local' &&
+      localHandleKeys.has(episodeKey(selectedEpisode))
+  );
+  const canReloadVideoInPlace = Boolean(
+    (selectedEpisode?.source === 'server' && selectedEpisode.has_video) || hasActiveLocalHandle
+  );
+  const hasAnyLocalEpisodeLoaded = useMemo(
+    () => episodes.some((ep) => ep.source === 'local'),
+    [episodes]
+  );
+  const showResumeLastFolderInHeader = Boolean(lastSavedFolder && !hasAnyLocalEpisodeLoaded);
+  const lastFolderDisplayLabel = lastSavedFolder
+    ? lastSavedFolder.episodeId || lastSavedFolder.folderName
+    : '';
+  const sheetHasLocalEdits = useMemo(() => {
+    if (!sheet) return false;
+    if (saveState === 'dirty') return true;
+    return sheet.rows.some(
+      (r) =>
+        r.direction_comment.trim().length > 0 ||
+        r.tags.length > 0 ||
+        (r.annotations && r.annotations.length > 0) ||
+        (r.captures && r.captures.length > 0) ||
+        r.status !== 'unreviewed'
+    );
+  }, [sheet, saveState]);
+
+  const handleRequestReloadLocalSheet = useCallback(() => {
+    if (sheetHasLocalEdits) {
+      setShowSheetReloadConfirm(true);
+    } else {
+      executeReloadLocalSheetFromDisk();
+    }
+  }, [sheetHasLocalEdits, executeReloadLocalSheetFromDisk]);
+
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0B0D11] text-[#E6EAF2]">
       {/* Strict 1-Row, 3-Zone Top Navigation Bar */}
@@ -2282,35 +3000,21 @@ export default function App() {
         {/* Zone 2: Episode Switcher & Clean Workspace Actions */}
         <nav className="flex items-center gap-5 min-w-0">
           <div className="flex items-center gap-2 min-w-0">
-            <select
-              aria-label="エピソード選択"
-              value={selectedEpKey}
-              onChange={(e) => handleSelectEpisodeKey(e.target.value)}
-              disabled={isLoadingEpisodes || episodes.length === 0}
-              className="h-8 max-w-[340px] px-2.5 rounded-md bg-[#161A23] border border-[#2A3140] hover:border-[#3A4357] focus:border-blue-500 outline-none text-xs font-mono text-[#E6EAF2] truncate cursor-pointer"
-            >
-              {episodes.length === 0 ? (
-                <option value="">エピソードなし</option>
-              ) : (
-                episodes.map((ep) => {
-                  const key = episodeKey(ep);
-                  const prefix = ep.source === 'local' ? '[ローカル] ' : `${ep.channel} / `;
-                  const profileTag =
-                    ep.render_meta?.render_profile === 'draft'
-                      ? ` [DRAFT ${ep.render_meta.height || 720}p]`
-                      : ep.render_meta?.render_profile === 'final'
-                        ? ` [FINAL ${ep.render_meta.height || 1080}p]`
-                        : '';
-                  return (
-                    <option key={key} value={key} className="bg-[#13161C]">
-                      {prefix}
-                      {ep.episode_id}
-                      {profileTag}
-                    </option>
-                  );
-                })
-              )}
-            </select>
+            <EpisodePickerPopover
+              episodes={visibleEpisodes}
+              hiddenServerEpisodes={hiddenServerEpisodes}
+              selectedEpisode={selectedEpisode}
+              selectedEpKey={selectedEpKey}
+              isLoadingEpisodes={isLoadingEpisodes}
+              getEpisodeKey={episodeKey}
+              getThumbnailUrl={getEpisodeThumbnailUrl}
+              episodeHasLocalEdits={episodeHasLocalEdits}
+              onSelectEpisodeKey={handleSelectEpisodeKey}
+              onDeleteLocalEpisode={handleDeleteLocalEpisode}
+              onHideServerEpisode={handleHideServerEpisode}
+              onRestoreAllHiddenServerEpisodes={handleRestoreAllHiddenServerEpisodes}
+              onOpenChange={setIsEpisodePickerOpen}
+            />
 
             <button
               type="button"
@@ -2338,16 +3042,48 @@ export default function App() {
               </span>
             )}
 
-            {selectedEpisode?.source === 'server' && selectedEpisode.has_video && (
+            {canReloadVideoInPlace && (
               <button
                 type="button"
                 onClick={handleReloadVideoInPlace}
                 disabled={isReloadingVideo}
-                title="現在の再生位置を保ったまま final.mp4 と render_meta.json を再読込"
+                title={
+                  hasActiveLocalHandle
+                    ? '現在の再生位置と編集中コメントを保ったまま、記憶済みフォルダから final.mp4 / render_meta.json / 字幕を再読込'
+                    : '現在の再生位置を保ったまま final.mp4 と render_meta.json を再読込'
+                }
                 className="h-7 px-2.5 rounded-md bg-[#161A23] hover:bg-[#1E2432] border border-[#2A3140] text-[11px] font-medium text-[#CBD5E1] hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45"
               >
                 <RefreshCw className={`w-3 h-3 ${isReloadingVideo ? 'animate-spin' : ''}`} />
                 <span>動画を再読込</span>
+              </button>
+            )}
+
+            {hasActiveLocalHandle && (
+              <button
+                type="button"
+                onClick={handleRequestReloadLocalSheet}
+                disabled={isReloadingSheet}
+                title="ディスク上の direction_sheet.json を再読込（編集中の内容がある場合は確認ダイアログを表示）"
+                className="h-7 px-2.5 rounded-md bg-[#161A23] hover:bg-[#1E2432] border border-[#2A3140] text-[11px] font-medium text-[#94A3B8] hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45"
+              >
+                <FileSpreadsheet className={`w-3 h-3 ${isReloadingSheet ? 'animate-pulse' : ''}`} />
+                <span>シートも再読込</span>
+              </button>
+            )}
+
+            {showResumeLastFolderInHeader && (
+              <button
+                type="button"
+                onClick={handleResumeLastFolder}
+                disabled={isResumingLastFolder}
+                title={`前回開いたローカルフォルダ（${lastFolderDisplayLabel}）を1クリックで再読込`}
+                className="h-7 px-2.5 rounded-md bg-blue-600/18 hover:bg-blue-600/28 border border-blue-500/45 text-[11px] font-medium text-blue-100 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <FolderSync className={`w-3.5 h-3.5 text-blue-300 shrink-0 ${isResumingLastFolder ? 'animate-spin' : ''}`} />
+                <span className="max-w-[240px] truncate">
+                  前回フォルダ（{lastFolderDisplayLabel}）を再読込
+                </span>
               </button>
             )}
           </div>
@@ -2389,26 +3125,61 @@ export default function App() {
       </header>
 
       {/* Main 2-Pane Studio Workspace */}
-      {loadError && episodes.length === 0 ? (
+      {visibleEpisodes.length === 0 && !isLoadingEpisodes ? (
         <main className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-          <p className="text-sm font-medium text-amber-300">{loadError}</p>
-          <p className="text-xs text-[#8B94A6] mt-1">
-            ローカルファイルを直接読み込んでレビューを開始することもできます。
+          <p className={`text-sm font-medium ${loadError ? 'text-amber-300' : 'text-[#E6EAF2]'}`}>
+            {loadError ??
+              (hiddenServerEpisodes.length > 0
+                ? '表示中のエピソードはありません（すべて非表示になっています）'
+                : 'エピソードがまだ読み込まれていません')}
           </p>
-          <div className="mt-4 flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => loadEpisodesList(true)}
-              className="h-8 px-3.5 rounded-md bg-[#1B202C] hover:bg-[#252C3C] border border-[#2E3647] text-xs text-white cursor-pointer"
-            >
-              再読み込み
-            </button>
+          <p className="text-xs text-[#8B94A6] mt-1">
+            ローカルの output フォルダを読み込んで、ブラウザ内だけで動画検収とディレクションを開始できます。
+          </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+            {hiddenServerEpisodes.length > 0 && (
+              <button
+                type="button"
+                onClick={handleRestoreAllHiddenServerEpisodes}
+                className="h-9 px-4 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>非表示のエピソードを復元 ({hiddenServerEpisodes.length}件)</span>
+              </button>
+            )}
+            {lastSavedFolder && (
+              <button
+                type="button"
+                onClick={handleResumeLastFolder}
+                disabled={isResumingLastFolder}
+                className={`h-9 px-4 rounded-md disabled:opacity-50 text-xs font-medium inline-flex items-center gap-2 cursor-pointer whitespace-nowrap ${
+                  hiddenServerEpisodes.length > 0
+                    ? 'bg-[#1B202C] hover:bg-[#252C3C] border border-[#2E3647] text-white'
+                    : 'bg-blue-600 hover:bg-blue-500 text-white'
+                }`}
+              >
+                <FolderSync className={`w-4 h-4 ${isResumingLastFolder ? 'animate-spin' : ''}`} />
+                <span>前回フォルダ（{lastFolderDisplayLabel}）を再読込</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setIsLocalImportOpen(true)}
-              className="h-8 px-3.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white cursor-pointer"
+              className={`h-9 px-4 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                lastSavedFolder || hiddenServerEpisodes.length > 0
+                  ? 'bg-[#1B202C] hover:bg-[#252C3C] border border-[#2E3647] text-white'
+                  : 'bg-blue-600 hover:bg-blue-500 text-white'
+              }`}
             >
-              ローカルファイルを読み込む
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>ローカルファイルを読み込む</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => loadEpisodesList(true)}
+              className="h-9 px-3.5 rounded-md bg-[#1B202C] hover:bg-[#252C3C] border border-[#2E3647] text-xs text-[#CBD5E1] hover:text-white cursor-pointer whitespace-nowrap"
+            >
+              再読み込み
             </button>
           </div>
         </main>
@@ -2900,6 +3671,61 @@ export default function App() {
                 alt="フレーム静止画プレビュー"
                 className="max-h-[72vh] w-auto object-contain rounded"
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Overwrite Dialog for Explicit Local Sheet Reload */}
+      {showSheetReloadConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setShowSheetReloadConfirm(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-lg bg-[#13161C] border border-[#2A3140] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[#222733] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <h2 className="text-sm font-semibold text-[#F1F5F9]">
+                  ディスクのシートで上書き再読込しますか？
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSheetReloadConfirm(false)}
+                aria-label="閉じる"
+                className="h-7 w-7 rounded text-[#8B94A6] hover:text-white hover:bg-[#1E2430] flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-2 text-xs text-[#CBD5E1] leading-relaxed">
+              <p>
+                現在 CutCue 上に入力・編集されているコメント、タグ、注釈、ステータスは、
+                フォルダ内の <span className="font-mono text-white">direction_sheet.json</span> の内容で上書きされます。
+              </p>
+              <p className="text-[#8B94A6]">
+                動画だけ最新化したい場合は、ヘッダーの「動画を再読込」を使うと編集中のコメントを保持したまま動画・字幕・render_meta を更新できます。
+              </p>
+            </div>
+            <div className="px-5 py-3 border-t border-[#222733] bg-[#0F1218] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSheetReloadConfirm(false)}
+                className="h-8 px-3 rounded-md text-xs text-[#94A3B8] hover:text-white hover:bg-[#1C2230] cursor-pointer whitespace-nowrap"
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                onClick={executeReloadLocalSheetFromDisk}
+                className="h-8 px-3.5 rounded-md bg-amber-600 hover:bg-amber-500 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
+              >
+                シートを上書き再読込
+              </button>
             </div>
           </div>
         </div>
