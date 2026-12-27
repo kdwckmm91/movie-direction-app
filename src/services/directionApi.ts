@@ -1,6 +1,7 @@
 import type { DirectionSheet, EpisodeSummary, RenderMeta } from '../types/direction';
 
 const LOCAL_DRAFT_PREFIX = 'cutcue_local_draft__';
+const HIDDEN_SERVER_EPISODES_KEY = 'cutcue_hidden_server_episodes_v1';
 
 export async function fetchServerEpisodes(): Promise<{
   repo_root: string;
@@ -106,6 +107,18 @@ export function getServerVideoUrl(
   return base;
 }
 
+export function getServerThumbnailUrl(
+  channel: string,
+  episodeId: string,
+  videoVersion?: string
+): string {
+  const base = `/api/episodes/${encodeURIComponent(channel)}/${encodeURIComponent(episodeId)}/thumbnail`;
+  if (videoVersion && videoVersion.trim()) {
+    return `${base}?v=${encodeURIComponent(videoVersion.trim())}`;
+  }
+  return base;
+}
+
 export function saveLocalSheetDraft(episodeKey: string, sheet: DirectionSheet): void {
   try {
     localStorage.setItem(LOCAL_DRAFT_PREFIX + episodeKey, JSON.stringify(sheet));
@@ -121,5 +134,56 @@ export function loadLocalSheetDraft(episodeKey: string): DirectionSheet | null {
     return JSON.parse(raw) as DirectionSheet;
   } catch {
     return null;
+  }
+}
+
+export function removeLocalSheetDraft(episodeKey: string): void {
+  try {
+    localStorage.removeItem(LOCAL_DRAFT_PREFIX + episodeKey);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
+export function loadHiddenServerEpisodeKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(HIDDEN_SERVER_EPISODES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function saveHiddenServerEpisodeKeys(keys: string[]): void {
+  try {
+    const unique = Array.from(new Set(keys.filter((k) => typeof k === 'string' && k.trim().length > 0)));
+    localStorage.setItem(HIDDEN_SERVER_EPISODES_KEY, JSON.stringify(unique));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function addHiddenServerEpisodeKey(episodeKey: string): string[] {
+  const current = loadHiddenServerEpisodeKeys();
+  const next = Array.from(new Set([...current, episodeKey]));
+  saveHiddenServerEpisodeKeys(next);
+  return next;
+}
+
+export function removeHiddenServerEpisodeKey(episodeKey: string): string[] {
+  const current = loadHiddenServerEpisodeKeys();
+  const next = current.filter((k) => k !== episodeKey);
+  saveHiddenServerEpisodeKeys(next);
+  return next;
+}
+
+export function clearHiddenServerEpisodeKeys(): void {
+  try {
+    localStorage.removeItem(HIDDEN_SERVER_EPISODES_KEY);
+  } catch {
+    // Ignore storage removal errors
   }
 }

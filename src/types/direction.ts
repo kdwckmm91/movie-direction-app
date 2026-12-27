@@ -138,6 +138,7 @@ export interface EpisodeSummary {
   ok_count: number;
   commented_count: number;
   render_meta?: RenderMeta | null;
+  thumbnail_url?: string;
   // Local browser mode fields
   local_video_url?: string;
   local_sheet?: DirectionSheet;
