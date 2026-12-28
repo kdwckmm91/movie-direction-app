@@ -10,11 +10,13 @@ export default defineConfig(({mode}) => {
     env.DIRECTION_REPO_ROOT || path.resolve(__dirname, '../ai-driven-moviemake')
   );
   const remotionSrc = path.resolve(repoRoot, 'remotion-studio/src');
-  if (!fs.existsSync(remotionSrc)) {
-    throw new Error(`remotion-studio/src not found at: ${remotionSrc}`);
-  }
+  const hasRemotionStudio = fs.existsSync(remotionSrc);
+  const remotionFallbackSrc = path.resolve(__dirname, 'src/shims/remotion-studio');
 
   return {
+    define: {
+      __REMOTION_STUDIO_AVAILABLE__: JSON.stringify(hasRemotionStudio),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -40,8 +42,8 @@ export default defineConfig(({mode}) => {
     resolve: {
       dedupe: ['react', 'react-dom', 'remotion', 'three'],
       alias: {
-        '@': remotionSrc,
-        '@remotion-studio': remotionSrc,
+        '@': hasRemotionStudio ? remotionSrc : path.resolve(__dirname, 'src'),
+        '@remotion-studio': hasRemotionStudio ? remotionSrc : remotionFallbackSrc,
         '@app': path.resolve(__dirname, 'src'),
         react: path.resolve(__dirname, 'node_modules/react'),
         'react-dom': path.resolve(__dirname, 'node_modules/react-dom'),
@@ -51,7 +53,9 @@ export default defineConfig(({mode}) => {
     },
     server: {
       fs: {
-        allow: [path.resolve(__dirname), path.resolve(repoRoot, 'remotion-studio')],
+        allow: hasRemotionStudio
+          ? [path.resolve(__dirname), path.resolve(repoRoot, 'remotion-studio')]
+          : [path.resolve(__dirname)],
       },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

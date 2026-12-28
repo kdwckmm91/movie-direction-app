@@ -93,3 +93,5 @@ declare module '@remotion-studio/Ch5ShortsVideo' {
   import type { EpisodeManifest } from '@remotion-studio/types';
   export const Ch5ShortsVideo: React.FC<{ manifest: EpisodeManifest }>;
 }
+
+declare const __REMOTION_STUDIO_AVAILABLE__: boolean;

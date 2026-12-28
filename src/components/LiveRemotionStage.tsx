@@ -431,6 +431,31 @@ export const LiveRemotionStage = forwardRef<LiveRemotionStageHandle, LiveRemotio
       [effectiveManifest]
     );
 
+    const isRemotionStudioAvailable =
+      typeof __REMOTION_STUDIO_AVAILABLE__ === 'undefined' ? true : __REMOTION_STUDIO_AVAILABLE__;
+
+    if (!isRemotionStudioAvailable) {
+      return (
+        <div className="w-full h-full flex flex-col items-center justify-center bg-[#06080C] text-center px-6 gap-3">
+          <AlertTriangle className="w-6 h-6 text-amber-400" />
+          <p className="text-sm font-medium text-amber-200">
+            Live Remotion プレビューはスタンドアロン環境では利用できません
+          </p>
+          <p className="text-xs text-[#94A3B8] max-w-md">
+            ローカル環境で DIRECTION_REPO_ROOT または隣接する ai-driven-moviemake/remotion-studio/src
+            を配置すると Live プレビューが有効になります。
+          </p>
+          <button
+            type="button"
+            onClick={onSwitchToMp4}
+            className="h-8 px-3 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+          >
+            MP4 モードへ戻る
+          </button>
+        </div>
+      );
+    }
+
     if (loading) {
       return (
         <div className="w-full h-full flex flex-col items-center justify-center bg-[#06080C] text-[#94A3B8] text-xs font-mono gap-2">
