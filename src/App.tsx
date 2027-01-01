@@ -81,6 +81,7 @@ import {
   formatAnnotationToken,
   formatTimecode,
   insertTokenAtCursor,
+  isActionableDirectionRow,
   normalizeUploadedSheet,
   parseSrt,
   removeTokenFromComment,
@@ -316,6 +317,7 @@ export default function App() {
   const [isBulkClearOpen, setIsBulkClearOpen] = useState(false);
   const [isShortcutHelpOpen, setIsShortcutHelpOpen] = useState(false);
   const [promptPreviewText, setPromptPreviewText] = useState<string | null>(null);
+  const [promptPreviewSkippedCount, setPromptPreviewSkippedCount] = useState<number>(0);
   const [previewCapture, setPreviewCapture] = useState<FrameCapture | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -2325,12 +2327,13 @@ export default function App() {
   // F-08: 1-Click AI Revision Prompt Copy
   const handleCopyAiPrompt = useCallback(async () => {
     if (!sheet) return;
-    const { markdown, count } = buildAiPromptMarkdown(sheet);
+    const { markdown, count, beatCount, skippedEmptyNeedsFixCount } = buildAiPromptMarkdown(sheet);
+    setPromptPreviewSkippedCount(skippedEmptyNeedsFixCount);
     try {
       await navigator.clipboard.writeText(markdown);
       showToast(
         count > 0
-          ? `修正指示プロンプト（${count}件のCue）をコピーしました`
+          ? `修正指示プロンプト（${count} Cue / ${beatCount} Beat）をコピーしました`
           : '対象Cueが0件ですがテンプレートをコピーしました',
         'success',
         {
@@ -2938,13 +2941,7 @@ export default function App() {
   const rows = sheet?.rows ?? [];
   const activeRow = activeRowIndex >= 0 && activeRowIndex < rows.length ? rows[activeRowIndex] : null;
   const actionableCount = useMemo(
-    () =>
-      rows.filter(
-        (r) =>
-          r.status === 'needs_fix' ||
-          r.direction_comment.trim().length > 0 ||
-          (r.annotations && r.annotations.length > 0)
-      ).length,
+    () => rows.filter(isActionableDirectionRow).length,
     [rows]
   );
 
@@ -3595,6 +3592,11 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {promptPreviewSkippedCount > 0 && (
+              <div className="px-5 py-2 bg-amber-500/10 border-b border-amber-500/25 text-[11px] text-amber-200">
+                ※ コメント・座標未記入の「要修正」行が {promptPreviewSkippedCount} 件除外されています
+              </div>
+            )}
             <pre className="flex-1 overflow-auto p-5 text-xs font-mono leading-relaxed text-[#E2E8F0] bg-[#0B0D11] whitespace-pre-wrap">
               {promptPreviewText}
             </pre>

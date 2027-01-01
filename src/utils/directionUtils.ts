@@ -507,100 +507,188 @@ export function removeTokenFromComment(text: string, token: string | undefined):
   return (before + after).replace(/[ \t]{2,}/g, ' ').trim();
 }
 
+export function isActionableDirectionRow(row: DirectionRow): boolean {
+  return (
+    row.direction_comment.trim().length > 0 ||
+    Boolean(row.annotations && row.annotations.length > 0) ||
+    Boolean(row.captures && row.captures.length > 0)
+  );
+}
+
+function toPct1(val: number, denom: number): string {
+  if (!Number.isFinite(val) || !Number.isFinite(denom) || denom <= 0) return '0%';
+  const pct = Math.round((val / denom) * 1000) / 10;
+  return `${pct}%`;
+}
+
 export function buildAiPromptMarkdown(sheet: DirectionSheet): {
   markdown: string;
   count: number;
+  beatCount: number;
+  skippedEmptyNeedsFixCount: number;
 } {
-  const actionable = sheet.rows.filter(
-    (row) =>
-      row.status === 'needs_fix' ||
-      row.direction_comment.trim().length > 0 ||
-      (row.annotations && row.annotations.length > 0)
-  );
+  const actionable = sheet.rows.filter(isActionableDirectionRow);
+  const skippedEmptyNeedsFixCount = sheet.rows.filter(
+    (r) => r.status === 'needs_fix' && !isActionableDirectionRow(r)
+  ).length;
+
+  const safeIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+  const isLocalFallback =
+    !sheet.channel ||
+    sheet.channel === 'local_import' ||
+    !safeIdRe.test(sheet.channel) ||
+    !safeIdRe.test(sheet.episode_id);
+  const isCh4 = !isLocalFallback && sheet.channel === 'ch4_trivia_shorts';
+
+  const epDir = isLocalFallback
+    ? 'channels/<channel>/episodes/<episode_id>'
+    : `channels/${sheet.channel}/episodes/${sheet.episode_id}`;
+  const biblePath = isLocalFallback
+    ? 'channels/<channel>/channel_bible.md'
+    : `channels/${sheet.channel}/channel_bible.md`;
+
+  // Group actionable rows by beat_id preserving first-seen order
+  const beatGroups = new Map<string, DirectionRow[]>();
+  for (const row of actionable) {
+    const key = row.beat_id || 'unknown_beat';
+    const list = beatGroups.get(key);
+    if (list) list.push(row);
+    else beatGroups.set(key, [row]);
+  }
+  const beatIds = Array.from(beatGroups.keys());
 
   const headerLines = [
-    `# 動画修正ディレクション指示書`,
-    `- **チャンネル**: \`${sheet.channel}\``,
-    `- **エピソードID**: \`${sheet.episode_id}\``,
-    `- **対象Cue件数**: ${actionable.length}件 / 全${sheet.rows.length}件`,
+    `# 動画修正ディレクション`,
     ``,
-    `以下の該当 Beat / Cue について、修正指示および座標パラメータに沿って \`script.json\` または Remotion 演出を更新してください。`,
-    ``,
+    isLocalFallback
+      ? `- **対象エピソード**: \`${sheet.episode_id}\`（ローカル読込）`
+      : `- **対象エピソード**: \`${epDir}\``,
+    isCh4
+      ? `- **編集対象**: \`${epDir}/scenario.json\`（必要に応じて Remotion 演出）`
+      : `- **編集対象**: \`${epDir}/script.json\`（必要に応じて Remotion 演出・\`ComposedScene\` / \`*Blocks.tsx\`）`,
+    `- **参照ルール**: \`${biblePath}\``,
+    `- **対象**: ${actionable.length} Cue（${beatIds.length} Beat）`,
   ];
 
   if (actionable.length === 0) {
     return {
-      markdown: [...headerLines, `> 現在「要修正」またはコメント・座標記入済みの Cue はありません。`].join('\n'),
+      markdown: [
+        ...headerLines,
+        ``,
+        `> 現在コメント・座標・静止画が記入された Cue はありません。`,
+      ].join('\n'),
       count: 0,
+      beatCount: 0,
+      skippedEmptyNeedsFixCount,
     };
   }
 
-  const itemBlocks = actionable.map((row, idx) => {
-    const statusLabel = STATUS_META[row.status]?.label ?? row.status;
-    const tagsLine = row.tags.length > 0 ? row.tags.join(', ') : '指定なし';
-    const captureLine =
-      row.captures && row.captures.length > 0
-        ? `- **添付フレーム静止画**: ${row.captures
-            .map((c) => `${formatTimecode(c.timestamp_sec, true)} (${c.label || 'PNG'})`)
-            .join(' / ')}`
-        : null;
+  const beatSections: string[] = [];
+  for (const [beatId, beatRows] of beatGroups.entries()) {
+    const cueBlocks = beatRows.map((row) => {
+      const lines: string[] = [
+        `#### Cue #${row.cue_index} (${row.time_label} / ${row.start_sec.toFixed(2)}s - ${row.end_sec.toFixed(2)}s)`,
+        `- **ナレーション**: ${row.narration || '（なし）'}`,
+      ];
 
-    const annotationLines: string[] = [];
-    if (row.annotations && row.annotations.length > 0) {
-      const firstRes = row.annotations[0].base_resolution;
-      annotationLines.push(
-        `- **座標アノテーション**（基準解像度: \`${firstRes.width}x${firstRes.height}\`）:`
-      );
-      for (const ann of row.annotations) {
-        const resTag = `${ann.base_resolution.width}x${ann.base_resolution.height}`;
-        const ts = `${ann.time_sec.toFixed(2)}s`;
-        if (ann.type === 'point' && ann.point) {
-          annotationLines.push(
-            `  - \`${ann.id}\` [point @ ${ts}, ${resTag}]: \`{ "x": ${ann.point.x}, "y": ${ann.point.y} }\``
-          );
-        } else if (ann.type === 'arrow' && ann.from && ann.to) {
-          annotationLines.push(
-            `  - \`${ann.id}\` [arrow @ ${ts}, ${resTag}]: \`{ "from": { "x": ${ann.from.x}, "y": ${ann.from.y} }, "to": { "x": ${ann.to.x}, "y": ${ann.to.y} } }\``
-          );
-        } else if (
-          ann.type === 'rect' &&
-          ann.center &&
-          typeof ann.width === 'number' &&
-          typeof ann.height === 'number'
-        ) {
-          const angle = normalizeAngleDeg(ann.angle_deg ?? 0);
-          const left = roundCoord(ann.center.x - ann.width / 2);
-          const top = roundCoord(ann.center.y - ann.height / 2);
-          annotationLines.push(
-            `  - \`${ann.id}\` [rect @ ${ts}, ${resTag}]: \`{ "center": { "x": ${ann.center.x}, "y": ${ann.center.y} }, "width": ${ann.width}, "height": ${ann.height}, "angle_deg": ${angle.toFixed(1)} }\` (CSS/Remotion: \`left: ${left}px; top: ${top}px; width: ${ann.width}px; height: ${ann.height}px; transform: rotate(${angle.toFixed(1)}deg);\`)`
-          );
-        } else if (ann.type === 'circle' && ann.center && typeof ann.radius === 'number') {
-          annotationLines.push(
-            `  - \`${ann.id}\` [circle @ ${ts}, ${resTag}]: \`{ "center": { "x": ${ann.center.x}, "y": ${ann.center.y} }, "radius": ${ann.radius} }\` (SVG/Remotion: \`<circle cx="${ann.center.x}" cy="${ann.center.y}" r="${ann.radius}" />\`)`
-          );
-        } else if (ann.type === 'box' && ann.box) {
-          annotationLines.push(
-            `  - \`${ann.id}\` [box @ ${ts}, ${resTag}]: \`{ "x": ${ann.box.x}, "y": ${ann.box.y}, "width": ${ann.box.width}, "height": ${ann.box.height} }\``
-          );
+      const curDir = row.current_direction.trim();
+      if (curDir) {
+        lines.push(`- **現状の演出**: ${curDir}`);
+      }
+
+      const comment = row.direction_comment.trim();
+      if (comment) {
+        lines.push(`- **指示**: ${comment}`);
+      }
+
+      if (row.annotations && row.annotations.length > 0) {
+        const firstRes = row.annotations[0].base_resolution;
+        lines.push(
+          `- **座標**（基準解像度: \`${firstRes.width}x${firstRes.height}\`）:`
+        );
+        lines.push(
+          `  > ※画面全体（${firstRes.width}x${firstRes.height}）に対する比率（screen%）。\`free_stage\` の \`stage_items\`（\`x/y/w/h\`）はステージ内側コンテナ基準のため目安値として調整`
+        );
+        for (const ann of row.annotations) {
+          const bw = ann.base_resolution.width || 1920;
+          const bh = ann.base_resolution.height || 1080;
+          const ts = `${ann.time_sec.toFixed(2)}s`;
+
+          if (ann.type === 'point' && ann.point) {
+            lines.push(
+              `  - \`${ann.id}\` [point @ ${ts}]: px(${ann.point.x}, ${ann.point.y}) / screen%(x=${toPct1(ann.point.x, bw)}, y=${toPct1(ann.point.y, bh)})`
+            );
+          } else if (ann.type === 'arrow' && ann.from && ann.to) {
+            lines.push(
+              `  - \`${ann.id}\` [arrow @ ${ts}]: px(${ann.from.x}, ${ann.from.y}) -> (${ann.to.x}, ${ann.to.y}) / screen%(${toPct1(ann.from.x, bw)}, ${toPct1(ann.from.y, bh)}) -> (${toPct1(ann.to.x, bw)}, ${toPct1(ann.to.y, bh)})`
+            );
+          } else if (
+            ann.type === 'rect' &&
+            ann.center &&
+            typeof ann.width === 'number' &&
+            typeof ann.height === 'number'
+          ) {
+            const angle = normalizeAngleDeg(ann.angle_deg ?? 0);
+            const left = roundCoord(ann.center.x - ann.width / 2);
+            const top = roundCoord(ann.center.y - ann.height / 2);
+            const hasRot = Math.abs(angle) >= 0.05;
+            const rotSuffix = hasRot
+              ? ` / center=(${toPct1(ann.center.x, bw)}, ${toPct1(ann.center.y, bh)}) rot=${angle.toFixed(1)}°`
+              : '';
+            lines.push(
+              `  - \`${ann.id}\` [rect @ ${ts}]: px(left=${left}, top=${top}, w=${ann.width}, h=${ann.height}) / screen%(left=${toPct1(left, bw)}, top=${toPct1(top, bh)}, w=${toPct1(ann.width, bw)}, h=${toPct1(ann.height, bh)})${rotSuffix}`
+            );
+          } else if (ann.type === 'circle' && ann.center && typeof ann.radius === 'number') {
+            lines.push(
+              `  - \`${ann.id}\` [circle @ ${ts}]: px(cx=${ann.center.x}, cy=${ann.center.y}, r=${ann.radius}) / screen%(cx=${toPct1(ann.center.x, bw)}, cy=${toPct1(ann.center.y, bh)}, r_w=${toPct1(ann.radius, bw)})`
+            );
+          } else if (ann.type === 'box' && ann.box) {
+            lines.push(
+              `  - \`${ann.id}\` [box @ ${ts}]: px(x=${ann.box.x}, y=${ann.box.y}, w=${ann.box.width}, h=${ann.box.height}) / screen%(x=${toPct1(ann.box.x, bw)}, y=${toPct1(ann.box.y, bh)}, w=${toPct1(ann.box.width, bw)}, h=${toPct1(ann.box.height, bh)})`
+            );
+          }
         }
       }
-    }
 
-    return [
-      `## ${idx + 1}. \`${row.beat_id}\` (Cue #${row.cue_index}) — ${row.time_label}`,
-      `- **ステータス**: ${statusLabel} / **カテゴリ**: ${tagsLine}`,
-      `- **時間帯**: ${row.start_sec.toFixed(2)}s 〜 ${row.end_sec.toFixed(2)}s`,
-      `- **ナレーション**: ${row.narration}`,
-      `- **現状の演出**: ${row.current_direction || '（記載なし）'}`,
-      `- **修正指示**: ${row.direction_comment.trim() || '（要修正フラグのみ・コメント未記入）'}`,
-      ...annotationLines,
-      ...(captureLine ? [captureLine] : []),
-    ].join('\n');
-  });
+      if (row.captures && row.captures.length > 0) {
+        lines.push(
+          `- **添付静止画**: ${row.captures
+            .map((c) => `${formatTimecode(c.timestamp_sec, true)} (${c.label || 'PNG'})`)
+            .join(' / ')}`
+        );
+      }
+
+      return lines.join('\n');
+    });
+
+    beatSections.push([`### Beat \`${beatId}\``, ``, cueBlocks.join('\n\n')].join('\n'));
+  }
+
+  const beatsArg = beatIds.join(',');
+  const footerLines = isCh4
+    ? [
+        `## 制約・完了チェック`,
+        `- 指示された Beat / Cue 以外は変更しない（無関係なファイル・他シーンの尺・未コミット変更を触らない）`,
+        `- 修正後、必要に応じて以下で検証・確認する:`,
+        `  1. シナリオ検証: \`python3 pipeline/validate_ch4_scenario.py ${epDir}/scenario.json\``,
+      ]
+    : [
+        `## 制約・完了チェック`,
+        `- 指示された Beat / Cue 以外は変更しない（無関係なファイル・他Beatの尺・未コミット変更を触らない）`,
+        `- 修正後、必要に応じて以下で検証・確認する:`,
+        `  1. 静的検証: \`python3 pipeline/validate_script.py ${epDir}/script.json\``,
+        `  2. Props 同期（\`script.json\` 変更時）: \`python3 pipeline/prepare_remotion.py ${epDir}/script.json\``,
+        `  3. レイアウト監査: \`python3 pipeline/audit_layout_dom.py ${epDir} --beats ${beatsArg}\``,
+        `  4. 差分確認レンダリング（Draft）: \`python3 pipeline/render_cached.py ${epDir}\`（TSX 修正時のみ \`--force-beats ${beatsArg}\`）`,
+      ];
 
   return {
-    markdown: [...headerLines, ...itemBlocks].join('\n\n'),
+    markdown: [headerLines.join('\n'), beatSections.join('\n\n'), footerLines.join('\n')].join(
+      '\n\n'
+    ),
     count: actionable.length,
+    beatCount: beatIds.length,
+    skippedEmptyNeedsFixCount,
   };
 }
 
