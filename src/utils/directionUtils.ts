@@ -557,6 +557,82 @@ export function buildAiPromptMarkdown(sheet: DirectionSheet): {
   }
   const beatIds = Array.from(beatGroups.keys());
 
+  // Map all rows per beat_id for full-beat timeline context
+  const allRowsByBeat = new Map<string, DirectionRow[]>();
+  for (const row of sheet.rows) {
+    const key = row.beat_id || 'unknown_beat';
+    const list = allRowsByBeat.get(key);
+    if (list) list.push(row);
+    else allRowsByBeat.set(key, [row]);
+  }
+  const actionableIds = new Set(actionable.map((r) => r.id));
+
+  const formatTimelineLine = (r: DirectionRow, labelPrefix?: string): string => {
+    const tag = actionableIds.has(r.id) ? ' **[★指示あり]**' : '';
+    const prefix = labelPrefix ? `${labelPrefix} ` : '';
+    const text = (r.narration || '（なし）').replace(/\s+/g, ' ').trim();
+    return `> - ${prefix}\`Cue #${r.cue_index}\` (${r.time_label})${tag}: ${text}`;
+  };
+
+  const buildBeatContextBlock = (beatId: string, targetRows: DirectionRow[]): string | null => {
+    const allBeatRows = allRowsByBeat.get(beatId) ?? [];
+    if (isCh4 || allBeatRows.length <= 1) {
+      // Ch 4 Shorts (1 scene = 1 row) or single-cue beat: attach +/-1 neighboring scene from sheet.rows
+      const targetRow = targetRows[0];
+      const globalIdx = sheet.rows.findIndex((r) => r.id === targetRow.id);
+      if (globalIdx < 0 || sheet.rows.length <= 1) return null;
+      const ctxLines: string[] = [`> **前後シーン文脈（音声・流れの基準）**`];
+      if (globalIdx > 0) {
+        const prev = sheet.rows[globalIdx - 1];
+        ctxLines.push(
+          `> - 直前 \`${prev.beat_id}\` (${prev.time_label}): ${(prev.narration || '（なし）').replace(/\s+/g, ' ').trim()}`
+        );
+      }
+      ctxLines.push(
+        `> - **現在 \`${targetRow.beat_id}\` (${targetRow.time_label}) [★指示あり]**: ${(targetRow.narration || '（なし）').replace(/\s+/g, ' ').trim()}`
+      );
+      if (globalIdx < sheet.rows.length - 1) {
+        const next = sheet.rows[globalIdx + 1];
+        ctxLines.push(
+          `> - 直後 \`${next.beat_id}\` (${next.time_label}): ${(next.narration || '（なし）').replace(/\s+/g, ' ').trim()}`
+        );
+      }
+      return ctxLines.join('\n');
+    }
+
+    // Standard multi-cue beat: show all cues if <= 8, otherwise window +/-2 around targets + first/last
+    const total = allBeatRows.length;
+    const includeIdx = new Set<number>();
+    if (total <= 8) {
+      for (let i = 0; i < total; i++) includeIdx.add(i);
+    } else {
+      includeIdx.add(0);
+      includeIdx.add(total - 1);
+      allBeatRows.forEach((r, idx) => {
+        if (actionableIds.has(r.id)) {
+          for (let d = -2; d <= 2; d++) {
+            const ni = idx + d;
+            if (ni >= 0 && ni < total) includeIdx.add(ni);
+          }
+        }
+      });
+    }
+
+    const sortedIdx = Array.from(includeIdx).sort((a, b) => a - b);
+    const lines: string[] = [`> **Beat 全 Cue タイムライン（音声同期の基準 / 全${total} Cue）**`];
+    let prevShown = -1;
+    for (const idx of sortedIdx) {
+      if (prevShown >= 0 && idx > prevShown + 1) {
+        const fromCue = allBeatRows[prevShown + 1].cue_index;
+        const toCue = allBeatRows[idx - 1].cue_index;
+        lines.push(`> - …（Cue #${fromCue}〜#${toCue} 省略）`);
+      }
+      lines.push(formatTimelineLine(allBeatRows[idx]));
+      prevShown = idx;
+    }
+    return lines.join('\n');
+  };
+
   const headerLines = [
     `# 動画修正ディレクション`,
     ``,
@@ -661,20 +737,27 @@ export function buildAiPromptMarkdown(sheet: DirectionSheet): {
       return lines.join('\n');
     });
 
-    beatSections.push([`### Beat \`${beatId}\``, ``, cueBlocks.join('\n\n')].join('\n'));
+    const ctxBlock = buildBeatContextBlock(beatId, beatRows);
+    const parts = [`### Beat \`${beatId}\``];
+    if (ctxBlock) parts.push('', ctxBlock);
+    parts.push('', cueBlocks.join('\n\n'));
+    beatSections.push(parts.join('\n'));
   }
 
   const beatsArg = beatIds.join(',');
   const footerLines = isCh4
     ? [
         `## 制約・完了チェック`,
-        `- 指示された Beat / Cue 以外は変更しない（無関係なファイル・他シーンの尺・未コミット変更を触らない）`,
+        `- 指示された Beat 以外は変更しない（無関係なファイル・他シーンの尺・未コミット変更を触らない）`,
+        `- **音声×映像の同期原則**: 画面演出の追加・改修に伴い当該シーンのナレーション（\`text\` / \`voiceText\`）と意味・タイミングが噛み合わなくなる場合は、当該シーンのナレーションも同時最適化してよい（変更時は必ず Before/After 差分を報告する）`,
         `- 修正後、必要に応じて以下で検証・確認する:`,
         `  1. シナリオ検証: \`python3 pipeline/validate_ch4_scenario.py ${epDir}/scenario.json\``,
       ]
     : [
         `## 制約・完了チェック`,
-        `- 指示された Beat / Cue 以外は変更しない（無関係なファイル・他Beatの尺・未コミット変更を触らない）`,
+        `- 指示された Beat 以外は変更しない（無関係なファイル・他Beatの尺・未コミット変更を触らない）`,
+        `- **音声×映像の同期原則**: 画面演出の追加・改修に伴い同 Beat 内のナレーションと意味・タイミングが噛み合わなくなる場合は、**同 Beat の \`script.json\`（\`cues[].text\`）も同時最適化してよい**（変更時は必ず Before/After 差分を報告し、\`prepare_remotion.py\` で音声再合成する）。未言及要素は言及 Cue まで非表示（\`opacity: 0\`）を原則とする`,
+        `- **実装前 Sync Table**: 演出を追加・改修する前に、対象 Beat の全 Cue について \`Cue # | ナレーション要点 | 画面状態（初出/変化/常駐/非表示） | 台本調整要否\` を確認してから編集に着手する`,
         `- 修正後、必要に応じて以下で検証・確認する:`,
         `  1. 静的検証: \`python3 pipeline/validate_script.py ${epDir}/script.json\``,
         `  2. Props 同期（\`script.json\` 変更時）: \`python3 pipeline/prepare_remotion.py ${epDir}/script.json\``,
